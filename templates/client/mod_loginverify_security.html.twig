@@ -1,0 +1,131 @@
+{% extends request.ajax ? "layout_blank.html.twig" : "layout_default.html.twig" %}
+
+{% block meta_title %}{{ 'Sign-in security'|trans }}{% endblock %}
+{% block page_header %}{{ 'Sign-in security'|trans }}{% endblock %}
+{% block breadcrumb %}
+    <li class="breadcrumb-item"><a href="{{ 'client/profile'|url }}">{{ 'Profile'|trans }}</a></li>
+    <li class="breadcrumb-item active" aria-current="page">{{ 'Sign-in security'|trans }}</li>
+{% endblock %}
+
+{% block content %}
+    {% set backup = client.loginverify_backup_email_get %}
+    <div class="row">
+        <div class="col-lg-6 mb-4">
+            <div class="card h-100">
+                <div class="card-body">
+                    <h5 class="card-title">{{ 'Email address'|trans }}</h5>
+                    <p>{{ 'Your email address is'|trans }} <strong>{{ profile.email }}</strong>.
+                        {{ 'Sign-in codes are sent to it, so a new address is only saved once you enter the code we send there.'|trans }}</p>
+
+                    <form id="loginverify-email-request" data-loginverify-step="request" data-next="loginverify-email-confirm"
+                          action="{{ 'loginverify/email_change_request'|api_url }}">
+                        <div class="mb-3">
+                            <label class="form-label" for="loginverify-new-email">{{ 'New email address'|trans }}</label>
+                            <input type="email" class="form-control" id="loginverify-new-email" name="email" required autocomplete="email">
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label" for="loginverify-password">{{ 'Current password'|trans }}</label>
+                            <input type="password" class="form-control" id="loginverify-password" name="password" required autocomplete="current-password">
+                        </div>
+                        <button class="btn btn-primary" type="submit">{{ 'Send code'|trans }}</button>
+                    </form>
+
+                    <form id="loginverify-email-confirm" class="d-none" data-loginverify-step="confirm"
+                          data-done="{{ 'Your email address was changed.'|trans }}"
+                          action="{{ 'loginverify/email_change_confirm'|api_url }}">
+                        <div class="mb-3">
+                            <label class="form-label" for="loginverify-email-code">{{ 'Code sent to the new address'|trans }}</label>
+                            <input type="text" class="form-control" id="loginverify-email-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required>
+                        </div>
+                        <button class="btn btn-primary" type="submit">{{ 'Change email address'|trans }}</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+
+        <div class="col-lg-6 mb-4">
+            <div class="card h-100">
+                <div class="card-body">
+                    <h5 class="card-title">{{ 'Backup email address'|trans }}</h5>
+                    <p>{{ 'Sign-in codes also go to a backup address, so you can still sign in when your main email is unavailable.'|trans }}</p>
+                    {% if backup.required and not backup.email %}
+                        <div class="alert alert-warning">{{ 'Your email address is at a domain hosted with us. If that service is ever down, sign-in codes cannot reach you. Add a backup address with another provider.'|trans }}</div>
+                    {% endif %}
+
+                    {% if backup.email %}
+                        <p>{{ 'Current backup address:'|trans }} <strong>{{ backup.email }}</strong></p>
+                        <form id="loginverify-backup-remove" class="mb-4" data-loginverify-step="confirm"
+                              data-done="{{ 'The backup email address was removed.'|trans }}"
+                              action="{{ 'loginverify/backup_email_remove'|api_url }}">
+                            <div class="mb-3">
+                                <label class="form-label" for="loginverify-backup-remove-password">{{ 'Current password'|trans }}</label>
+                                <input type="password" class="form-control" id="loginverify-backup-remove-password" name="password" required autocomplete="current-password">
+                            </div>
+                            <button class="btn btn-outline-danger" type="submit">{{ 'Remove backup address'|trans }}</button>
+                        </form>
+                    {% endif %}
+
+                    <form id="loginverify-backup-request" data-loginverify-step="request" data-next="loginverify-backup-confirm"
+                          action="{{ 'loginverify/backup_email_request'|api_url }}">
+                        <div class="mb-3">
+                            <label class="form-label" for="loginverify-backup-email">{{ backup.email ? 'Replace with'|trans : 'Backup email address'|trans }}</label>
+                            <input type="email" class="form-control" id="loginverify-backup-email" name="email" required autocomplete="email">
+                        </div>
+                        <div class="mb-3">
+                            <label class="form-label" for="loginverify-backup-password">{{ 'Current password'|trans }}</label>
+                            <input type="password" class="form-control" id="loginverify-backup-password" name="password" required autocomplete="current-password">
+                        </div>
+                        <button class="btn btn-primary" type="submit">{{ 'Send code'|trans }}</button>
+                    </form>
+
+                    <form id="loginverify-backup-confirm" class="d-none" data-loginverify-step="confirm"
+                          data-done="{{ 'The backup email address was saved.'|trans }}"
+                          action="{{ 'loginverify/backup_email_confirm'|api_url }}">
+                        <div class="mb-3">
+                            <label class="form-label" for="loginverify-backup-code">{{ 'Code sent to the backup address'|trans }}</label>
+                            <input type="text" class="form-control" id="loginverify-backup-code" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" required>
+                        </div>
+                        <button class="btn btn-primary" type="submit">{{ 'Save backup address'|trans }}</button>
+                    </form>
+                </div>
+            </div>
+        </div>
+    </div>
+{% endblock %}
+
+{% block js %}
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    var notify = function (message, type) {
+        if (window.FOSSBilling.ui && window.FOSSBilling.ui.notify) {
+            window.FOSSBilling.ui.notify(message, type);
+        } else {
+            window.alert(message);
+        }
+    };
+
+    // A request form sends a code and shows its confirm form; a confirm form
+    // finishes the change and reloads the page.
+    document.querySelectorAll('form[data-loginverify-step]').forEach(function (form) {
+        form.addEventListener('submit', function (event) {
+            event.preventDefault();
+            var data = Object.fromEntries(new FormData(form).entries());
+            window.FOSSBilling.api.makeRequest('POST', form.action, JSON.stringify(data), function () {
+                if (form.dataset.loginverifyStep === 'request') {
+                    form.classList.add('d-none');
+                    var next = document.getElementById(form.dataset.next);
+                    next.classList.remove('d-none');
+                    next.querySelector('input').focus();
+                    notify('{{ 'We sent a code to the address you entered.'|trans|e('js') }}', 'success');
+                } else {
+                    notify(form.dataset.done, 'success');
+                    window.setTimeout(function () { window.location.reload(); }, 1200);
+                }
+            }, function (error) {
+                notify(error.message, 'error');
+            });
+        });
+    });
+});
+</script>
+{% endblock %}

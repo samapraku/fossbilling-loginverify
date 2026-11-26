@@ -1,0 +1,59 @@
+{% extends "layout_public.html.twig" %}
+
+{% block meta_title %}{{ 'Restore email address'|trans }}{% endblock %}
+
+{% block body %}
+<div class="container h-100">
+    <div class="row h-75 justify-content-center align-items-center">
+        <div class="col-md-8 col-lg-6">
+            <div class="card my-4">
+                <div class="card-body">
+                    <h5 class="mb-3">{{ 'Restore email address'|trans }}</h5>
+                    {% if undo_error %}
+                        <p class="text-danger mb-0">{{ undo_error }}</p>
+                    {% else %}
+                        <div id="loginverify-undo">
+                            <p>{{ 'The email address of your account was changed from :old to :new on :date.'|trans({':old': undo.old_email, ':new': undo.new_email, ':date': undo.changed_at}) }}</p>
+                            <p>{{ 'If you did not make this change, restore your address. Everyone signed in to your account will be signed out.'|trans }}</p>
+                            <form id="loginverify-undo-form" action="{{ 'loginverify/email_change_undo'|api_url(role: 'guest') }}">
+                                <input type="hidden" name="hash" value="{{ hash }}">
+                                <button class="btn btn-primary w-100" type="submit">{{ 'Restore my email address'|trans }}</button>
+                            </form>
+                        </div>
+                        <div id="loginverify-undo-done" class="d-none">
+                            <p>{{ 'Your email address was restored and all sessions were signed out.'|trans }}</p>
+                            <p><strong>{{ 'Reset your password now: whoever changed it knows your current one.'|trans }}</strong></p>
+                            <a class="btn btn-primary w-100" href="{{ 'password-reset'|url }}">{{ 'Reset password'|trans }}</a>
+                        </div>
+                    {% endif %}
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block js %}
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    var form = document.getElementById('loginverify-undo-form');
+    if (!form) {
+        return;
+    }
+    form.addEventListener('submit', function (event) {
+        event.preventDefault();
+        var data = Object.fromEntries(new FormData(form).entries());
+        window.FOSSBilling.api.makeRequest('POST', form.action, JSON.stringify(data), function () {
+            document.getElementById('loginverify-undo').classList.add('d-none');
+            document.getElementById('loginverify-undo-done').classList.remove('d-none');
+        }, function (error) {
+            if (window.FOSSBilling.ui && window.FOSSBilling.ui.notify) {
+                window.FOSSBilling.ui.notify(error.message, 'error');
+            } else {
+                window.alert(error.message);
+            }
+        });
+    });
+});
+</script>
+{% endblock %}

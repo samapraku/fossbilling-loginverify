@@ -1,0 +1,29 @@
+{% block subject %}[{{ guest.system_company.name }}] Your sign-in code: {{ verification_code }}{% endblock %}
+{% block content %}
+<!DOCTYPE html>
+<html>
+<head>
+	<meta charset="utf-8">
+	<style type="text/css">
+		body { font-family: Arial, sans-serif; font-size: 14px; color: #333333; }
+		h1 { font-size: 24px; font-weight: bold; margin: 0 0 20px; }
+		p { margin: 0 0 10px; }
+		.code { font-size: 28px; font-weight: bold; letter-spacing: 6px; margin: 20px 0; }
+		.muted { color: #777777; font-size: 12px; }
+		.signature { font-style: italic; color: #999999; margin-top: 20px; border-top: 1px solid #cccccc; padding-top: 10px; }
+	</style>
+</head>
+<body>
+	<h1>Your sign-in code</h1>
+	<p>Hello {{ c.first_name }} {{ c.last_name }},</p>
+	<p>Someone entered your password to sign in to your client area from a browser we have not seen before. To finish signing in, enter this code:</p>
+	<p class="code">{{ verification_code }}</p>
+	<p>The code expires in {{ minutes }} minutes.</p>
+	<p class="muted">Requested {{ requested_at }} from IP {{ ip }} ({{ country }}).</p>
+
+	<p><strong>Did not try to sign in?</strong> Someone knows your password. Do not share this code with anyone, and <a href="{{ 'password-reset'|url(area: 'client') }}" target="_blank">reset your password</a> now. Our staff will never ask you for this code.</p>
+
+	<p class="signature">{{ guest.system_company.signature }}</p>
+</body>
+</html>
+{% endblock %}

@@ -1,0 +1,117 @@
+{#
+ # Sign-in code step, shown under the login form.
+ #
+ # client/login answers error 2601 when the browser is not remembered: the
+ # code was emailed and the sign-in waits in the session. This widget takes
+ # over the login form's submit so it can see that error, then swaps the form
+ # for the code step. It also opens on the code step when a sign-in is already
+ # waiting, e.g. after a reload or a sign-in from another form.
+ #}
+{% set loginverify = guest.loginverify_status %}
+<div id="loginverify-step" class="{{ loginverify.pending ? '' : 'd-none' }}">
+    <p id="loginverify-message" class="mb-3">
+        {% if loginverify.pending %}
+            {{ 'We emailed a sign-in code to :email. Enter it to finish signing in.'|trans({':email': loginverify.email}) }}
+        {% endif %}
+    </p>
+    <form id="loginverify-form" method="post" action="{{ 'loginverify/verify'|api_url(role: 'guest') }}">
+        <div class="mb-3">
+            <label class="form-label" for="loginverify-code">{{ 'Sign-in code'|trans }}</label>
+            <input class="form-control" id="loginverify-code" type="text" name="code" inputmode="numeric" autocomplete="one-time-code" maxlength="7" pattern="[0-9 ]*" required="required">
+        </div>
+        <div class="form-check mb-3">
+            <input class="form-check-input" id="loginverify-remember" type="checkbox" name="remember" value="1" checked>
+            <label class="form-check-label" for="loginverify-remember">{{ 'Remember this browser'|trans }}</label>
+        </div>
+        <button type="submit" class="btn btn-primary w-100 mb-3">{{ 'Verify and sign in'|trans }}</button>
+    </form>
+    <div class="d-flex justify-content-between">
+        <button type="button" class="btn btn-link p-0" id="loginverify-resend">{{ 'Send a new code'|trans }}</button>
+        <button type="button" class="btn btn-link p-0" id="loginverify-cancel">{{ 'Start over'|trans }}</button>
+    </div>
+</div>
+
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+    var step = document.getElementById('loginverify-step');
+    var loginForm = document.querySelector('form[action*="guest/client/login"]');
+    var api = window.FOSSBilling && window.FOSSBilling.api;
+    if (!step || !loginForm || !api) {
+        return;
+    }
+
+    var redirect = '/';
+    try {
+        redirect = JSON.parse(loginForm.dataset.fbApi || '{}').redirect || redirect;
+    } catch (e) {}
+
+    var notify = function (message, type) {
+        if (window.FOSSBilling.ui && window.FOSSBilling.ui.notify) {
+            window.FOSSBilling.ui.notify(message, type);
+        } else {
+            window.alert(message);
+        }
+    };
+    var showStep = function (message) {
+        if (message) {
+            document.getElementById('loginverify-message').textContent = message;
+        }
+        loginForm.classList.add('d-none');
+        step.classList.remove('d-none');
+        document.getElementById('loginverify-code').focus();
+    };
+    var hideStep = function () {
+        step.classList.add('d-none');
+        loginForm.classList.remove('d-none');
+    };
+    var post = function (url, data, done, failed) {
+        api.makeRequest('POST', url, JSON.stringify(data), done, failed || function (error) {
+            notify(error.message, 'error');
+        });
+    };
+
+    if (!step.classList.contains('d-none')) {
+        loginForm.classList.add('d-none');
+    }
+
+    // Capture phase on the document runs before the core form handler.
+    document.addEventListener('submit', function (event) {
+        if (event.target !== loginForm) {
+            return;
+        }
+        event.preventDefault();
+        event.stopImmediatePropagation();
+
+        var data = Object.fromEntries(new FormData(loginForm).entries());
+        post(loginForm.action, data, function () {
+            window.location.href = redirect;
+        }, function (error) {
+            if (Number(error.code) === 2601 /* Service::ERROR_CODE_REQUIRED */) {
+                showStep(error.message);
+            } else {
+                notify(error.message, 'error');
+            }
+        });
+    }, true);
+
+    document.getElementById('loginverify-form').addEventListener('submit', function (event) {
+        event.preventDefault();
+        post(this.action, {
+            code: document.getElementById('loginverify-code').value,
+            remember: document.getElementById('loginverify-remember').checked ? 1 : 0
+        }, function () {
+            window.location.href = redirect;
+        });
+    });
+
+    document.getElementById('loginverify-resend').addEventListener('click', function () {
+        post('{{ 'loginverify/resend'|api_url(role: 'guest') }}', {}, function () {
+            notify('{{ 'A new code was sent.'|trans|e('js') }}', 'success');
+        });
+    });
+
+    document.getElementById('loginverify-cancel').addEventListener('click', function () {
+        post('{{ 'loginverify/cancel'|api_url(role: 'guest') }}', {}, hideStep);
+    });
+});
+</script>

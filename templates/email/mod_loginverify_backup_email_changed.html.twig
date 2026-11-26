@@ -1,0 +1,30 @@
+{% block subject %}[{{ guest.system_company.name }}] {% if added %}A backup email address was added to your account{% else %}The backup email address was removed from your account{% endif %}{% endblock %}
+{% block content %}
+<!DOCTYPE html>
+<html>
+<head>
+	<meta charset="utf-8">
+	<style type="text/css">
+		body { font-family: Arial, sans-serif; font-size: 14px; color: #333333; }
+		h1 { font-size: 24px; font-weight: bold; margin: 0 0 20px; }
+		p { margin: 0 0 10px; }
+		.code { font-size: 28px; font-weight: bold; letter-spacing: 6px; margin: 20px 0; }
+		.muted { color: #777777; font-size: 12px; }
+		.signature { font-style: italic; color: #999999; margin-top: 20px; border-top: 1px solid #cccccc; padding-top: 10px; }
+	</style>
+</head>
+<body>
+	<h1>{% if added %}Backup email address added{% else %}Backup email address removed{% endif %}</h1>
+	<p>Hello {{ c.first_name }} {{ c.last_name }},</p>
+	{% if added %}
+	<p><strong>{{ backup_email }}</strong> was added as the backup email address of your client account (request from IP {{ ip }}). Sign-in codes will also be sent to it.</p>
+	{% else %}
+	<p>The backup email address <strong>{{ backup_email }}</strong> was removed from your client account (request from IP {{ ip }}).</p>
+	{% endif %}
+	<p>If you made this change, there is nothing to do.</p>
+	<p><strong>If you did not make this change</strong>, someone has access to your account: reset your password from the sign-in page and open a support ticket.</p>
+
+	<p class="signature">{{ guest.system_company.signature }}</p>
+</body>
+</html>
+{% endblock %}

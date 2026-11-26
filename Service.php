@@ -1,0 +1,1404 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * SPDX-License-Identifier: Apache-2.0.
+ *
+ * @license http://www.apache.org/licenses/LICENSE-2.0 Apache-2.0
+ */
+
+namespace Box\Mod\Loginverify;
+
+use Box\Mod\Client\Entity\Client;
+use Box\Mod\Client\Event\AfterClientLoginEvent;
+use Box\Mod\Client\Event\AfterClientPasswordResetEvent;
+use Box\Mod\Profile\Event\AfterClientProfilePasswordChangeEvent;
+use Box\Mod\Profile\Event\BeforeClientProfileUpdateEvent;
+use Box\Mod\Widgets\ProviderInterface;
+use Doctrine\DBAL\Connection;
+use FOSSBilling\Core\Container\InjectionAwareInterface;
+use FOSSBilling\Core\Exception\BaseException;
+use FOSSBilling\Core\Exception\InformationException;
+use FOSSBilling\Core\Http\CookieNames;
+use FOSSBilling\Core\System\Config;
+use FOSSBilling\Core\Validation\EmailValidator;
+use Symfony\Component\EventDispatcher\Attribute\AsEventListener;
+
+/**
+ * Emails a one-time code when a client signs in from a browser that has not
+ * been verified before, and guards the account's email address with a code
+ * sent to the new address.
+ *
+ * A correct password alone no longer opens the client area from a new device,
+ * which stops credential-stuffing bots that hold valid email/password pairs
+ * but not access to the victim's inbox.
+ */
+class Service implements InjectionAwareInterface, ProviderInterface
+{
+    public const MODE_OFF = 'off';
+    public const MODE_MONITOR = 'monitor';
+    public const MODE_ENFORCE = 'enforce';
+
+    /** API error code the login widget checks for to switch to the code step. */
+    public const ERROR_CODE_REQUIRED = 2601;
+    public const ERROR_CODE_RATE_LIMITED = 2602;
+
+    public const PURPOSE_LOGIN = 'login';
+    public const PURPOSE_EMAIL_CHANGE = 'email_change';
+    public const PURPOSE_BACKUP_EMAIL = 'backup_email';
+
+    public const SESSION_PENDING = 'loginverify_pending';
+    public const COOKIE_PREFIX = 'fb_trusted_device_';
+
+    public const CODE_TTL_SECONDS = 600;
+    public const MAX_ATTEMPTS = 5;
+    public const RESEND_COOLDOWN_SECONDS = 60;
+    public const MAX_SENDS_PER_CHALLENGE = 3;
+    /** Caps code emails per account so a bot cannot flood a victim's inbox. */
+    public const MAX_LOGIN_CODES_PER_HOUR = 5;
+    public const MAX_EMAIL_CHANGES_PER_HOUR = 3;
+    public const UNDO_TTL_DAYS = 7;
+
+    /** Runs before other listeners, so a held sign-in is not recorded as a login. */
+    public const LISTENER_PRIORITY = 1000;
+
+    private const SESSION_ATTRIBUTES_PREFIX = '_sf2_attributes|';
+
+    /** @var array<string, true> tables known to exist in this process */
+    private static array $knownTables = [];
+
+    /** Set while this module finishes a sign-in, so its own login event is let through. */
+    private static bool $completingLogin = false;
+
+    protected ?\Pimple\Container $di = null;
+
+    public function setDi(\Pimple\Container $di): void
+    {
+        $this->di = $di;
+    }
+
+    public function getDi(): ?\Pimple\Container
+    {
+        return $this->di;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function getModulePermissions(): array
+    {
+        return [
+            'view' => [
+                'type' => 'bool',
+                'display_name' => __trans('View login verification'),
+                'description' => __trans('Allows the staff member to view sign-in code activity and remembered browsers.'),
+            ],
+            'manage' => [
+                'type' => 'bool',
+                'display_name' => __trans('Manage login verification'),
+                'description' => __trans('Allows the staff member to let a client sign in without a code, forget remembered browsers and sign all clients out.'),
+            ],
+            'manage_settings' => [],
+        ];
+    }
+
+    /**
+     * @return array<int, array{slot: string, template: string, priority?: int}>
+     */
+    public function getWidgets(): array
+    {
+        return [
+            ['slot' => 'client.page.login.form.after', 'template' => 'mod_loginverify_login'],
+            ['slot' => 'client.index.dashboard.client.after', 'template' => 'mod_loginverify_dashboard'],
+        ];
+    }
+
+    public function install(): bool
+    {
+        $this->ensureSchema();
+
+        return true;
+    }
+
+    public function uninstall(): bool
+    {
+        // Tables are kept so that re-activating the module does not sign every
+        // client's remembered browsers out.
+        return true;
+    }
+
+    /**
+     * @param array<string, mixed> $manifest
+     */
+    public function update(array $manifest): bool
+    {
+        $this->ensureSchema();
+
+        return true;
+    }
+
+    /*
+     * EVENTS
+     */
+
+    /**
+     * FOSSBilling dispatches this after the password was accepted and before
+     * the session is marked as signed in, so throwing here holds the sign-in.
+     */
+    #[AsEventListener(priority: self::LISTENER_PRIORITY)]
+    public function onAfterClientLogin(AfterClientLoginEvent $event): void
+    {
+        if (self::$completingLogin) {
+            return;
+        }
+
+        $this->checkLogin($event->clientId, (string) ($event->ip ?? ''));
+    }
+
+    #[AsEventListener]
+    public function onBeforeClientProfileUpdate(BeforeClientProfileUpdateEvent $event): void
+    {
+        if ($this->getConfig()['mode'] === self::MODE_OFF) {
+            return;
+        }
+
+        $email = trim((string) ($event->data['email'] ?? ''));
+        if ($email === '') {
+            return;
+        }
+
+        $client = $this->getClient($event->clientId);
+        if (strcasecmp($email, (string) $client->getEmail()) !== 0) {
+            throw new InformationException('To change your email address, use the Sign-in security page. We will send a confirmation code to the new address.');
+        }
+    }
+
+    #[AsEventListener]
+    public function onAfterClientProfilePasswordChange(AfterClientProfilePasswordChangeEvent $event): void
+    {
+        $this->revokeDevices($event->clientId);
+    }
+
+    #[AsEventListener]
+    public function onAfterClientPasswordReset(AfterClientPasswordResetEvent $event): void
+    {
+        $this->revokeDevices($event->clientId);
+    }
+
+    /*
+     * CONFIGURATION
+     */
+
+    /**
+     * @return array{mode: string, trust_days: int, known_before: string}
+     */
+    public function getConfig(): array
+    {
+        $config = $this->di['mod_config']('loginverify');
+
+        $mode = $config['mode'] ?? self::MODE_OFF;
+        if (!in_array($mode, [self::MODE_OFF, self::MODE_MONITOR, self::MODE_ENFORCE], true)) {
+            $mode = self::MODE_OFF;
+        }
+
+        $knownBefore = (string) ($config['known_before'] ?? '2024-01-01');
+        if (\DateTime::createFromFormat('Y-m-d', $knownBefore) === false) {
+            $knownBefore = '2024-01-01';
+        }
+
+        return [
+            'mode' => $mode,
+            'trust_days' => max(1, min(365, (int) ($config['trust_days'] ?? 30))),
+            'known_before' => $knownBefore,
+        ];
+    }
+
+    /*
+     * SIGN-IN
+     */
+
+    /**
+     * Returns to let the sign-in finish, or throws to hold it until the
+     * emailed code is entered.
+     */
+    public function checkLogin(int $clientId, string $ip): void
+    {
+        $config = $this->getConfig();
+        if ($config['mode'] === self::MODE_OFF) {
+            return;
+        }
+
+        $this->ensureSchema();
+        $country = $this->countryOf($ip);
+
+        $device = $this->findTrustedDevice($clientId);
+        if ($device !== null) {
+            // Each sign-in renews the trust, so a browser in regular use is
+            // not asked for a code again; only one left unused expires. The
+            // country is not compared: satellite and VPN addresses change
+            // country between sign-ins, and the cookie cannot be guessed.
+            $days = $config['trust_days'];
+            $this->db()->executeStatement(
+                'UPDATE loginverify_device SET last_used_at = :now, last_ip = :ip, expires_at = :expires WHERE id = :id',
+                ['now' => $this->now(), 'ip' => $ip, 'expires' => $this->now($days * 86400), 'id' => $device['id']]
+            );
+            $this->setTrustCookie($clientId, (string) $_COOKIE[self::COOKIE_PREFIX . $clientId], $days);
+            $this->logEvent($clientId, 'trusted_device', $ip, $country);
+
+            return;
+        }
+
+        if ($this->consumeBypass($clientId)) {
+            $this->trustDevice($clientId, $ip, $country, 'bypass');
+            $this->logEvent($clientId, 'bypass_used', $ip, $country);
+            $this->di['logger']->info('Login verification bypass used for client #{client_id}', ['client_id' => $clientId]);
+
+            return;
+        }
+
+        if ($config['mode'] === self::MODE_MONITOR) {
+            if ($this->isKnownCountry($clientId, $country, $config['known_before'])) {
+                $this->trustDevice($clientId, $ip, $country, 'known_country');
+                $this->logEvent($clientId, 'monitor_trusted', $ip, $country);
+            } else {
+                $this->logEvent($clientId, 'monitor_would_challenge', $ip, $country);
+            }
+
+            return;
+        }
+
+        $this->startLoginChallenge($clientId, $ip, $country);
+    }
+
+    /**
+     * Returns the state of the pending sign-in for the code form.
+     *
+     * @return array<string, mixed>
+     */
+    public function getPendingLogin(): array
+    {
+        $pending = $this->di['session']->get(self::SESSION_PENDING);
+        if (!is_array($pending)) {
+            return ['pending' => false];
+        }
+
+        $challenge = $this->loadChallenge((int) $pending['challenge_id'], (int) $pending['client_id'], self::PURPOSE_LOGIN);
+        if ($challenge === null || !$this->isChallengeUsable($challenge)) {
+            $this->di['session']->delete(self::SESSION_PENDING);
+
+            return ['pending' => false];
+        }
+
+        return [
+            'pending' => true,
+            'email' => $this->maskedCodeRecipients((int) $pending['client_id']),
+            'expires_in' => max(0, strtotime((string) $challenge['expires_at']) - time()),
+            'resend_in' => $this->resendWait($challenge),
+        ];
+    }
+
+    /**
+     * Checks the emailed code and finishes the sign-in that is waiting for it.
+     *
+     * @return array<string, mixed> - session data, as from client/login
+     */
+    public function verifyLoginCode(string $code, bool $remember, string $ip): array
+    {
+        $pending = $this->di['session']->get(self::SESSION_PENDING);
+        if (!is_array($pending)) {
+            throw new InformationException('Your sign-in has expired. Please sign in again.');
+        }
+
+        $clientId = (int) $pending['client_id'];
+        $challenge = $this->loadChallenge((int) $pending['challenge_id'], $clientId, self::PURPOSE_LOGIN);
+        if ($challenge === null || !$this->isChallengeUsable($challenge)) {
+            $this->di['session']->delete(self::SESSION_PENDING);
+
+            throw new InformationException('Your sign-in code has expired. Please sign in again.');
+        }
+
+        $country = $this->countryOf($ip);
+        if (!$this->checkCode($challenge, $code)) {
+            $this->logEvent($clientId, 'code_failed', $ip, $country);
+            $left = self::MAX_ATTEMPTS - ((int) $challenge['attempts'] + 1);
+            if ($left <= 0) {
+                $this->di['session']->delete(self::SESSION_PENDING);
+
+                throw new InformationException('Too many incorrect codes. Please sign in again.');
+            }
+
+            throw new InformationException('That code is not correct. Attempts left: :left.', [':left' => $left]);
+        }
+
+        $this->di['session']->delete(self::SESSION_PENDING);
+
+        $client = $this->getClient($clientId);
+        if ($client->getStatus() !== Client::ACTIVE) {
+            throw new InformationException('Please check your login details.', [], 401);
+        }
+
+        if ($remember) {
+            $this->trustDevice($clientId, $ip, $country, 'code');
+        }
+        $this->logEvent($clientId, 'code_verified', $ip, $country);
+
+        return $this->completeLogin($client, $ip);
+    }
+
+    public function resendLoginCode(string $ip): bool
+    {
+        $pending = $this->di['session']->get(self::SESSION_PENDING);
+        if (!is_array($pending)) {
+            throw new InformationException('Your sign-in has expired. Please sign in again.');
+        }
+
+        $clientId = (int) $pending['client_id'];
+        $challenge = $this->loadChallenge((int) $pending['challenge_id'], $clientId, self::PURPOSE_LOGIN);
+        if ($challenge === null || !$this->isChallengeUsable($challenge)) {
+            $this->di['session']->delete(self::SESSION_PENDING);
+
+            throw new InformationException('Your sign-in code has expired. Please sign in again.');
+        }
+
+        $wait = $this->resendWait($challenge);
+        if ($wait > 0) {
+            throw new InformationException('Please wait :seconds seconds before requesting another code.', [':seconds' => $wait]);
+        }
+        if ((int) $challenge['sends'] >= self::MAX_SENDS_PER_CHALLENGE) {
+            throw new InformationException('No more codes can be sent for this sign-in. Please sign in again.');
+        }
+
+        $code = $this->generateCode();
+        $this->db()->executeStatement(
+            'UPDATE loginverify_challenge
+                SET code_hash = :hash, sends = sends + 1, last_sent_at = :now, expires_at = :expires, updated_at = :now
+              WHERE id = :id',
+            [
+                'hash' => $this->hashCode((int) $challenge['id'], $code),
+                'now' => $this->now(),
+                'expires' => $this->now(self::CODE_TTL_SECONDS),
+                'id' => $challenge['id'],
+            ]
+        );
+        $country = $this->countryOf($ip);
+        $this->sendLoginCode($clientId, $code, $ip, $country);
+        $this->logEvent($clientId, 'code_resent', $ip, $country);
+
+        return true;
+    }
+
+    public function cancelPendingLogin(): bool
+    {
+        $this->di['session']->delete(self::SESSION_PENDING);
+
+        return true;
+    }
+
+    /**
+     * Marks the session as signed in, the way client/login does once no
+     * listener holds the sign-in, and records the login for other modules.
+     *
+     * @return array<string, mixed>
+     */
+    private function completeLogin(Client $client, string $ip): array
+    {
+        self::$completingLogin = true;
+
+        try {
+            $this->di['event_dispatcher']->dispatch(new AfterClientLoginEvent((int) $client->getId(), $ip));
+        } finally {
+            self::$completingLogin = false;
+        }
+
+        $session = $this->di['session'];
+        $oldSession = $session->getId();
+        $session->regenerateId();
+        $result = $this->di['mod_service']('client')->toSessionArray($client);
+        $session->set('client_id', $client->getId());
+
+        $this->di['logger']->info('Client #{client_id} logged in', ['client_id' => $client->getId()]);
+        $session->delete('redirect_uri');
+
+        if (!empty($client->getLang())) {
+            $this->di['cookie_queue']->queue(CookieNames::LOCALE, $client->getLang(), strtotime('+1 month'), '/');
+        }
+
+        $this->di['mod_service']('cart')->transferFromOtherSession((string) $oldSession);
+
+        return $result;
+    }
+
+    /*
+     * EMAIL CHANGE
+     */
+
+    public function requestEmailChange(Client $client, string $newEmail, string $password, string $ip): bool
+    {
+        $this->ensureSchema();
+
+        $newEmail = (string) EmailValidator::validateAndSanitizeEmail($newEmail);
+        if (strcasecmp($newEmail, (string) $client->getEmail()) === 0) {
+            throw new InformationException('This is already your email address.');
+        }
+        if (!$this->di['password']->verify($password, (string) $client->getPass())) {
+            throw new InformationException('Current password incorrect');
+        }
+        if ($this->di['mod_service']('client')->emailAlreadyRegistered($newEmail, $client)) {
+            throw new InformationException('Can not change email. It is already registered.');
+        }
+
+        $recent = (int) $this->db()->fetchOne(
+            'SELECT COUNT(*) FROM loginverify_challenge WHERE client_id = :c AND purpose = :p AND created_at > :since',
+            ['c' => $client->getId(), 'p' => self::PURPOSE_EMAIL_CHANGE, 'since' => $this->now(-3600)]
+        );
+        if ($recent >= self::MAX_EMAIL_CHANGES_PER_HOUR) {
+            throw new InformationException('Too many email change requests. Please try again in an hour.');
+        }
+
+        // Only the newest request counts.
+        $this->db()->executeStatement(
+            'UPDATE loginverify_challenge SET consumed_at = :now WHERE client_id = :c AND purpose = :p AND consumed_at IS NULL',
+            ['now' => $this->now(), 'c' => $client->getId(), 'p' => self::PURPOSE_EMAIL_CHANGE]
+        );
+
+        $code = $this->generateCode();
+        $country = $this->countryOf($ip);
+        $this->createChallenge((int) $client->getId(), self::PURPOSE_EMAIL_CHANGE, $code, $ip, $country, $newEmail);
+
+        $this->di['mod_service']('email')->sendTemplate([
+            'code' => 'mod_loginverify_email_change_code',
+            'to' => $newEmail,
+            'to_name' => $client->getFullName(),
+            'c' => ['first_name' => $client->getFirstName(), 'last_name' => $client->getLastName()],
+            'verification_code' => $code,
+            'minutes' => intdiv(self::CODE_TTL_SECONDS, 60),
+            'send_now' => true,
+        ]);
+        $this->logEvent((int) $client->getId(), 'email_change_requested', $ip, $country);
+
+        return true;
+    }
+
+    public function confirmEmailChange(Client $client, string $code, string $ip): bool
+    {
+        $this->ensureSchema();
+
+        $challenge = $this->fetchRow(
+            'SELECT * FROM loginverify_challenge
+              WHERE client_id = :c AND purpose = :p AND consumed_at IS NULL
+              ORDER BY id DESC LIMIT 1',
+            ['c' => $client->getId(), 'p' => self::PURPOSE_EMAIL_CHANGE]
+        );
+        if ($challenge === [] || !$this->isChallengeUsable($challenge)) {
+            throw new InformationException('Your code has expired. Please request a new one.');
+        }
+        if (!$this->checkCode($challenge, $code)) {
+            $left = self::MAX_ATTEMPTS - ((int) $challenge['attempts'] + 1);
+            if ($left <= 0) {
+                throw new InformationException('Too many incorrect codes. Please request a new one.');
+            }
+
+            throw new InformationException('That code is not correct. Attempts left: :left.', [':left' => $left]);
+        }
+
+        $newEmail = (string) $challenge['target_email'];
+        if ($this->di['mod_service']('client')->emailAlreadyRegistered($newEmail, $client)) {
+            throw new InformationException('Can not change email. It is already registered.');
+        }
+
+        $oldEmail = (string) $client->getEmail();
+        // The code that just arrived proves the new address works.
+        $client->setEmail($newEmail)->setEmailApproved(true)->setUpdatedAt(new \DateTimeImmutable());
+        $this->di['em']->flush();
+
+        $undoToken = bin2hex(random_bytes(32));
+        $this->db()->executeStatement(
+            'INSERT INTO loginverify_email_change (client_id, old_email, new_email, undo_hash, undo_expires_at, ip, created_at, updated_at)
+             VALUES (:c, :old, :new, :hash, :expires, :ip, :now, :now)',
+            [
+                'c' => $client->getId(),
+                'old' => $oldEmail,
+                'new' => $newEmail,
+                'hash' => hash('sha256', $undoToken),
+                'expires' => $this->now(self::UNDO_TTL_DAYS * 86400),
+                'ip' => $ip,
+                'now' => $this->now(),
+            ]
+        );
+
+        $this->di['mod_service']('email')->sendTemplate([
+            'code' => 'mod_loginverify_email_changed',
+            'to' => $oldEmail,
+            'to_name' => $client->getFullName(),
+            'c' => ['first_name' => $client->getFirstName(), 'last_name' => $client->getLastName()],
+            'new_email' => $this->maskEmail($newEmail),
+            'undo_url' => $this->di['url']->link('loginverify/undo/' . $undoToken),
+            'undo_days' => self::UNDO_TTL_DAYS,
+            'ip' => $ip,
+            'send_now' => true,
+        ]);
+
+        $this->logEvent((int) $client->getId(), 'email_changed', $ip, $this->countryOf($ip));
+        $this->di['logger']->info('Client #{client_id} changed email address after code confirmation', ['client_id' => $client->getId()]);
+
+        return true;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function getEmailChangeUndo(string $token): array
+    {
+        $row = $this->findUndo($token);
+
+        return [
+            'old_email' => $this->maskEmail((string) $row['old_email']),
+            'new_email' => $this->maskEmail((string) $row['new_email']),
+            'changed_at' => $row['created_at'],
+        ];
+    }
+
+    /**
+     * Restores the previous email address from the link mailed to it, and
+     * signs every session and remembered browser of the account out.
+     */
+    public function undoEmailChange(string $token, string $ip): bool
+    {
+        $row = $this->findUndo($token);
+        $client = $this->getClient((int) $row['client_id']);
+
+        $oldEmail = (string) $row['old_email'];
+        if ($this->di['mod_service']('client')->emailAlreadyRegistered($oldEmail, $client)) {
+            throw new InformationException('This email address is now used by another account. Please contact support.');
+        }
+
+        // Following the link proves the old address works.
+        $client->setEmail($oldEmail)->setEmailApproved(true)->setUpdatedAt(new \DateTimeImmutable());
+        $this->di['em']->flush();
+
+        $this->db()->executeStatement(
+            'UPDATE loginverify_email_change SET undone_at = :now, updated_at = :now WHERE id = :id',
+            ['now' => $this->now(), 'id' => $row['id']]
+        );
+
+        $this->revokeDevices((int) $client->getId());
+        // Whoever changed the address may also have set a backup address to
+        // keep receiving sign-in codes.
+        $this->db()->executeStatement('DELETE FROM loginverify_backup_email WHERE client_id = :c', ['c' => $client->getId()]);
+        $this->di['mod_service']('profile')->invalidateSessions('client', (int) $client->getId());
+
+        $this->logEvent((int) $client->getId(), 'email_change_undone', $ip, $this->countryOf($ip));
+        $this->di['logger']->info('Email change for client #{client_id} was undone from the link sent to the old address', ['client_id' => $client->getId()]);
+
+        return true;
+    }
+
+    /*
+     * BACKUP EMAIL
+     */
+
+    /**
+     * The confirmed backup address of a client, or null.
+     */
+    public function getBackupEmail(int $clientId): ?string
+    {
+        $this->ensureSchema();
+        $email = $this->db()->fetchOne('SELECT email FROM loginverify_backup_email WHERE client_id = :c', ['c' => $clientId]);
+
+        return is_string($email) && $email !== '' ? $email : null;
+    }
+
+    /**
+     * Whether the client's email address is at a domain the client hosts or
+     * registered on this FOSSBilling installation. If that service is down or
+     * suspended, sign-in codes cannot reach the client, so a backup address
+     * elsewhere is required.
+     */
+    public function isBackupEmailRequired(Client $client): bool
+    {
+        $domain = $this->emailDomain((string) $client->getEmail());
+
+        return $domain !== '' && in_array($domain, $this->clientDomains((int) $client->getId()), true);
+    }
+
+    /**
+     * @return array{email: ?string, required: bool}
+     */
+    public function getBackupEmailStatus(Client $client): array
+    {
+        return [
+            'email' => $this->getBackupEmail((int) $client->getId()),
+            'required' => $this->isBackupEmailRequired($client),
+        ];
+    }
+
+    public function requestBackupEmail(Client $client, string $backupEmail, string $password, string $ip): bool
+    {
+        $this->ensureSchema();
+
+        $backupEmail = (string) EmailValidator::validateAndSanitizeEmail($backupEmail);
+        if (!$this->di['password']->verify($password, (string) $client->getPass())) {
+            throw new InformationException('Current password incorrect');
+        }
+        if (strcasecmp($backupEmail, (string) $client->getEmail()) === 0) {
+            throw new InformationException('The backup email address must be different from your main address.');
+        }
+        if (in_array($this->emailDomain($backupEmail), $this->clientDomains((int) $client->getId()), true)) {
+            throw new InformationException('The backup email address must not be at a domain hosted or registered with us, so that it still works if that service is down. Use an address with another provider.');
+        }
+
+        $recent = (int) $this->db()->fetchOne(
+            'SELECT COUNT(*) FROM loginverify_challenge WHERE client_id = :c AND purpose = :p AND created_at > :since',
+            ['c' => $client->getId(), 'p' => self::PURPOSE_BACKUP_EMAIL, 'since' => $this->now(-3600)]
+        );
+        if ($recent >= self::MAX_EMAIL_CHANGES_PER_HOUR) {
+            throw new InformationException('Too many requests. Please try again in an hour.');
+        }
+
+        $this->db()->executeStatement(
+            'UPDATE loginverify_challenge SET consumed_at = :now WHERE client_id = :c AND purpose = :p AND consumed_at IS NULL',
+            ['now' => $this->now(), 'c' => $client->getId(), 'p' => self::PURPOSE_BACKUP_EMAIL]
+        );
+
+        $code = $this->generateCode();
+        $country = $this->countryOf($ip);
+        $this->createChallenge((int) $client->getId(), self::PURPOSE_BACKUP_EMAIL, $code, $ip, $country, $backupEmail);
+
+        $this->di['mod_service']('email')->sendTemplate([
+            'code' => 'mod_loginverify_backup_email_code',
+            'to' => $backupEmail,
+            'to_name' => $client->getFullName(),
+            'c' => ['first_name' => $client->getFirstName(), 'last_name' => $client->getLastName()],
+            'verification_code' => $code,
+            'minutes' => intdiv(self::CODE_TTL_SECONDS, 60),
+            'send_now' => true,
+        ]);
+        $this->logEvent((int) $client->getId(), 'backup_email_requested', $ip, $country);
+
+        return true;
+    }
+
+    public function confirmBackupEmail(Client $client, string $code, string $ip): bool
+    {
+        $this->ensureSchema();
+
+        $challenge = $this->fetchRow(
+            'SELECT * FROM loginverify_challenge
+              WHERE client_id = :c AND purpose = :p AND consumed_at IS NULL
+              ORDER BY id DESC LIMIT 1',
+            ['c' => $client->getId(), 'p' => self::PURPOSE_BACKUP_EMAIL]
+        );
+        if ($challenge === [] || !$this->isChallengeUsable($challenge)) {
+            throw new InformationException('Your code has expired. Please request a new one.');
+        }
+        if (!$this->checkCode($challenge, $code)) {
+            $left = self::MAX_ATTEMPTS - ((int) $challenge['attempts'] + 1);
+            if ($left <= 0) {
+                throw new InformationException('Too many incorrect codes. Please request a new one.');
+            }
+
+            throw new InformationException('That code is not correct. Attempts left: :left.', [':left' => $left]);
+        }
+
+        $backupEmail = (string) $challenge['target_email'];
+        $this->db()->executeStatement(
+            'INSERT INTO loginverify_backup_email (client_id, email, verified_at, created_at, updated_at)
+             VALUES (:c, :email, :now, :now, :now)
+             ON DUPLICATE KEY UPDATE email = VALUES(email), verified_at = VALUES(verified_at), updated_at = VALUES(updated_at)',
+            ['c' => $client->getId(), 'email' => $backupEmail, 'now' => $this->now()]
+        );
+        $this->notifyBackupEmailChange($client, $backupEmail, true, $ip);
+        $this->logEvent((int) $client->getId(), 'backup_email_set', $ip, $this->countryOf($ip));
+        $this->di['logger']->info('Client #{client_id} set a backup email address for sign-in codes', ['client_id' => $client->getId()]);
+
+        return true;
+    }
+
+    public function removeBackupEmail(Client $client, string $password, string $ip): bool
+    {
+        $this->ensureSchema();
+        if (!$this->di['password']->verify($password, (string) $client->getPass())) {
+            throw new InformationException('Current password incorrect');
+        }
+
+        $backupEmail = $this->getBackupEmail((int) $client->getId());
+        if ($backupEmail === null) {
+            return true;
+        }
+        $this->db()->executeStatement('DELETE FROM loginverify_backup_email WHERE client_id = :c', ['c' => $client->getId()]);
+        $this->notifyBackupEmailChange($client, $backupEmail, false, $ip);
+        $this->logEvent((int) $client->getId(), 'backup_email_removed', $ip, $this->countryOf($ip));
+        $this->di['logger']->info('Client #{client_id} removed the backup email address', ['client_id' => $client->getId()]);
+
+        return true;
+    }
+
+    /**
+     * Removes a client's backup address on behalf of staff, e.g. after the
+     * client lost access to it.
+     */
+    public function adminRemoveBackupEmail(int $clientId): bool
+    {
+        $this->ensureSchema();
+        $this->db()->executeStatement('DELETE FROM loginverify_backup_email WHERE client_id = :c', ['c' => $clientId]);
+        $this->logEvent($clientId, 'backup_email_removed_by_staff', null, null);
+        $this->di['logger']->info('Removed the backup email address of client #{client_id}', ['client_id' => $clientId]);
+
+        return true;
+    }
+
+    /**
+     * Tells the main address that a backup address was set or removed, so
+     * that an attacker who is signed in cannot quietly add their own.
+     */
+    private function notifyBackupEmailChange(Client $client, string $backupEmail, bool $added, string $ip): void
+    {
+        $this->di['mod_service']('email')->sendTemplate([
+            'code' => 'mod_loginverify_backup_email_changed',
+            'to_client' => $client->getId(),
+            'backup_email' => $this->maskEmail($backupEmail),
+            'added' => $added,
+            'ip' => $ip,
+            'send_now' => true,
+        ]);
+    }
+
+    private function emailDomain(string $email): string
+    {
+        $at = strrpos($email, '@');
+
+        return $at === false ? '' : strtolower(trim(substr($email, $at + 1)));
+    }
+
+    /**
+     * Domains of the client's hosting accounts and of the domains the client
+     * registered or transferred here, in any state.
+     *
+     * @return list<string>
+     */
+    private function clientDomains(int $clientId): array
+    {
+        $domains = $this->db()->fetchFirstColumn(
+            'SELECT LOWER(CONCAT(sld, tld)) FROM service_hosting WHERE client_id = :c AND sld IS NOT NULL
+             UNION
+             SELECT LOWER(CONCAT(sld, tld)) FROM service_domain WHERE client_id = :c AND sld IS NOT NULL',
+            ['c' => $clientId]
+        );
+
+        return array_values(array_unique(array_map('strval', $domains)));
+    }
+
+    /*
+     * ADMINISTRATION
+     */
+
+    public function grantBypass(int $clientId, int $hours, ?int $adminId): bool
+    {
+        $this->ensureSchema();
+        $this->getClient($clientId);
+
+        $hours = max(1, min(168, $hours));
+        $this->db()->executeStatement(
+            'INSERT INTO loginverify_bypass (client_id, admin_id, expires_at, created_at) VALUES (:c, :a, :expires, :now)',
+            ['c' => $clientId, 'a' => $adminId, 'expires' => $this->now($hours * 3600), 'now' => $this->now()]
+        );
+        $this->logEvent($clientId, 'bypass_granted', null, null);
+        $this->di['logger']->info('Granted login verification bypass for client #{client_id} for {hours} hours', ['client_id' => $clientId, 'hours' => $hours]);
+
+        return true;
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    public function getDevices(int $clientId): array
+    {
+        $this->ensureSchema();
+
+        return $this->db()->fetchAllAssociative(
+            'SELECT id, source, country, first_ip, last_ip, user_agent, created_at, last_used_at, expires_at, revoked_at
+               FROM loginverify_device WHERE client_id = :c ORDER BY id DESC LIMIT 50',
+            ['c' => $clientId]
+        );
+    }
+
+    public function revokeDevice(int $deviceId): bool
+    {
+        $this->ensureSchema();
+        $this->db()->executeStatement(
+            'UPDATE loginverify_device SET revoked_at = :now WHERE id = :id AND revoked_at IS NULL',
+            ['now' => $this->now(), 'id' => $deviceId]
+        );
+
+        return true;
+    }
+
+    public function revokeDevices(int $clientId): bool
+    {
+        $this->ensureSchema();
+        $this->db()->executeStatement(
+            'UPDATE loginverify_device SET revoked_at = :now WHERE client_id = :c AND revoked_at IS NULL',
+            ['now' => $this->now(), 'c' => $clientId]
+        );
+
+        return true;
+    }
+
+    /**
+     * @return list<array{event: mixed, last_24h: int, last_7d: int, clients_7d: int}>
+     */
+    public function getStats(): array
+    {
+        $this->ensureSchema();
+
+        $rows = $this->db()->fetchAllAssociative(
+            'SELECT event,
+                    SUM(created_at > :day) AS last_24h,
+                    COUNT(*) AS last_7d,
+                    COUNT(DISTINCT client_id) AS clients_7d
+               FROM loginverify_event WHERE created_at > :week
+              GROUP BY event ORDER BY event',
+            ['day' => $this->now(-86400), 'week' => $this->now(-7 * 86400)]
+        );
+
+        return array_map(fn (array $r): array => [
+            'event' => $r['event'],
+            'last_24h' => (int) $r['last_24h'],
+            'last_7d' => (int) $r['last_7d'],
+            'clients_7d' => (int) $r['clients_7d'],
+        ], $rows);
+    }
+
+    /**
+     * Sign-in codes from the last week that were never entered: they expired
+     * or were guessed wrong five times. Whoever triggered them had the right
+     * password, so unless the client explains them (look at the countries),
+     * the password is stolen and should be reset.
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function getUnverifiedChallenges(): array
+    {
+        $this->ensureSchema();
+
+        return $this->db()->fetchAllAssociative(
+            'SELECT ch.client_id, c.email, COUNT(*) AS codes_sent, MAX(ch.created_at) AS last_sent,
+                    GROUP_CONCAT(DISTINCT ch.country) AS countries
+               FROM loginverify_challenge ch
+               JOIN client c ON c.id = ch.client_id
+              WHERE ch.purpose = :p AND ch.created_at > :week
+                AND (
+                    (ch.consumed_at IS NULL AND ch.expires_at <= :now)
+                    OR ch.attempts >= :max
+                )
+              GROUP BY ch.client_id, c.email
+              ORDER BY last_sent DESC LIMIT 200',
+            ['p' => self::PURPOSE_LOGIN, 'week' => $this->now(-7 * 86400), 'now' => $this->now(), 'max' => self::MAX_ATTEMPTS]
+        );
+    }
+
+    /**
+     * Signs every client out. Used when switching to enforce mode, so that
+     * sessions opened by an attacker before the switch do not survive it.
+     */
+    public function signOutAllClients(): int
+    {
+        $count = 0;
+        $sessions = $this->db()->fetchAllAssociative('SELECT id, content FROM session WHERE content IS NOT NULL AND OCTET_LENGTH(content) > 0');
+        foreach ($sessions as $session) {
+            $content = $session['content'];
+            $data = is_resource($content) ? (string) stream_get_contents($content) : (string) $content;
+            $clientId = $this->sessionAttributes($data)['client_id'] ?? null;
+            if (is_int($clientId) && $clientId > 0) {
+                $this->db()->executeStatement('DELETE FROM session WHERE id = :id', ['id' => $session['id']]);
+                ++$count;
+            }
+        }
+        $this->di['logger']->info('Signed out {count} client sessions', ['count' => $count]);
+
+        return $count;
+    }
+
+    /**
+     * The attribute bag of a stored Symfony session, as Profile does it.
+     *
+     * @return array<string, mixed>
+     */
+    private function sessionAttributes(string $data): array
+    {
+        if (!str_starts_with($data, self::SESSION_ATTRIBUTES_PREFIX)) {
+            return [];
+        }
+
+        // PHP concatenates the serialized bags; unserialize() returns the
+        // first and warns about the rest.
+        set_error_handler(static fn (int $severity, string $message): bool => $severity === E_WARNING && str_starts_with($message, 'unserialize():'), E_WARNING);
+
+        try {
+            $attributes = unserialize(substr($data, strlen(self::SESSION_ATTRIBUTES_PREFIX)), ['allowed_classes' => false]);
+        } finally {
+            restore_error_handler();
+        }
+
+        return is_array($attributes) ? $attributes : [];
+    }
+
+    /*
+     * INTERNALS
+     */
+
+    private function startLoginChallenge(int $clientId, string $ip, ?string $country): never
+    {
+        $sentLastHour = (int) $this->db()->fetchOne(
+            'SELECT COALESCE(SUM(sends), 0) FROM loginverify_challenge WHERE client_id = :c AND purpose = :p AND created_at > :since',
+            ['c' => $clientId, 'p' => self::PURPOSE_LOGIN, 'since' => $this->now(-3600)]
+        );
+        if ($sentLastHour >= self::MAX_LOGIN_CODES_PER_HOUR) {
+            $this->logEvent($clientId, 'code_rate_limited', $ip, $country);
+
+            throw new InformationException('Too many sign-in attempts for this account. Please try again in an hour or reset your password.', null, self::ERROR_CODE_RATE_LIMITED);
+        }
+
+        $code = $this->generateCode();
+        $challengeId = $this->createChallenge($clientId, self::PURPOSE_LOGIN, $code, $ip, $country, null);
+        $this->sendLoginCode($clientId, $code, $ip, $country);
+
+        $this->di['session']->set(self::SESSION_PENDING, ['client_id' => $clientId, 'challenge_id' => $challengeId]);
+        $this->logEvent($clientId, 'code_sent', $ip, $country);
+        $this->di['logger']->info('Sent sign-in verification code to client #{client_id}', ['client_id' => $clientId]);
+
+        throw new InformationException('We emailed a sign-in code to :email. Enter it on the sign-in page to finish signing in.', [':email' => $this->maskedCodeRecipients($clientId)], self::ERROR_CODE_REQUIRED);
+    }
+
+    private function sendLoginCode(int $clientId, string $code, string $ip, ?string $country): void
+    {
+        $vars = [
+            'code' => 'mod_loginverify_code',
+            'verification_code' => $code,
+            'minutes' => intdiv(self::CODE_TTL_SECONDS, 60),
+            'ip' => $ip,
+            'country' => $country ?? 'unknown',
+            'requested_at' => gmdate('Y-m-d H:i') . ' UTC',
+            'send_now' => true,
+        ];
+        $email = $this->di['mod_service']('email');
+        $email->sendTemplate($vars + ['to_client' => $clientId]);
+
+        // Also to the backup address, which reaches the client when the
+        // primary one is down, e.g. because it is hosted on the service the
+        // client needs to sign in to restore.
+        $backup = $this->getBackupEmail($clientId);
+        if ($backup !== null) {
+            $client = $this->getClient($clientId);
+            $email->sendTemplate($vars + [
+                'to' => $backup,
+                'to_name' => $client->getFullName(),
+                'c' => ['first_name' => $client->getFirstName(), 'last_name' => $client->getLastName()],
+            ]);
+        }
+    }
+
+    /**
+     * The addresses a sign-in code goes to, masked, for messages.
+     */
+    private function maskedCodeRecipients(int $clientId): string
+    {
+        $masked = [$this->maskEmail((string) $this->getClient($clientId)->getEmail())];
+        $backup = $this->getBackupEmail($clientId);
+        if ($backup !== null) {
+            $masked[] = $this->maskEmail($backup);
+        }
+
+        return implode(' and ', $masked);
+    }
+
+    private function createChallenge(int $clientId, string $purpose, string $code, string $ip, ?string $country, ?string $targetEmail): int
+    {
+        $now = $this->now();
+        $this->db()->executeStatement(
+            'INSERT INTO loginverify_challenge
+                (client_id, purpose, code_hash, target_email, ip, country, attempts, sends, last_sent_at, expires_at, created_at, updated_at)
+             VALUES (:c, :p, :hash, :target, :ip, :country, 0, 1, :now, :expires, :now, :now)',
+            [
+                'c' => $clientId,
+                'p' => $purpose,
+                'hash' => '',
+                'target' => $targetEmail,
+                'ip' => $ip,
+                'country' => $country,
+                'now' => $now,
+                'expires' => $this->now(self::CODE_TTL_SECONDS),
+            ]
+        );
+        $id = (int) $this->db()->lastInsertId();
+
+        // The hash is keyed on the row id, so it is written once the id exists.
+        $this->db()->executeStatement(
+            'UPDATE loginverify_challenge SET code_hash = :hash WHERE id = :id',
+            ['hash' => $this->hashCode($id, $code), 'id' => $id]
+        );
+
+        return $id;
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function loadChallenge(int $challengeId, int $clientId, string $purpose): ?array
+    {
+        $row = $this->fetchRow(
+            'SELECT * FROM loginverify_challenge WHERE id = :id AND client_id = :c AND purpose = :p',
+            ['id' => $challengeId, 'c' => $clientId, 'p' => $purpose]
+        );
+
+        return $row === [] ? null : $row;
+    }
+
+    /**
+     * @param array<string, mixed> $challenge
+     */
+    private function isChallengeUsable(array $challenge): bool
+    {
+        return $challenge['consumed_at'] === null
+            && (int) $challenge['attempts'] < self::MAX_ATTEMPTS
+            && strtotime((string) $challenge['expires_at']) > time();
+    }
+
+    /**
+     * Compares the code and records the attempt. A correct code consumes the
+     * challenge; the fifth wrong one does too.
+     *
+     * @param array<string, mixed> $challenge
+     */
+    private function checkCode(array $challenge, string $code): bool
+    {
+        $code = preg_replace('/\D/', '', $code) ?? '';
+        $ok = strlen($code) === 6 && hash_equals((string) $challenge['code_hash'], $this->hashCode((int) $challenge['id'], $code));
+
+        $attempts = (int) $challenge['attempts'] + ($ok ? 0 : 1);
+        $consumed = $ok || $attempts >= self::MAX_ATTEMPTS;
+        $this->db()->executeStatement(
+            'UPDATE loginverify_challenge SET attempts = :a, consumed_at = :consumed, updated_at = :now WHERE id = :id',
+            ['a' => $attempts, 'consumed' => $consumed ? $this->now() : null, 'now' => $this->now(), 'id' => $challenge['id']]
+        );
+
+        return $ok;
+    }
+
+    /**
+     * @param array<string, mixed> $challenge
+     */
+    private function resendWait(array $challenge): int
+    {
+        return max(0, strtotime((string) $challenge['last_sent_at']) + self::RESEND_COOLDOWN_SECONDS - time());
+    }
+
+    private function generateCode(): string
+    {
+        return str_pad((string) random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+    }
+
+    private function hashCode(int $challengeId, string $code): string
+    {
+        return hash_hmac('sha256', $challengeId . ':' . $code, (string) Config::getProperty('info.salt'));
+    }
+
+    /**
+     * @return array<string, mixed>|null
+     */
+    private function findTrustedDevice(int $clientId): ?array
+    {
+        $token = $_COOKIE[self::COOKIE_PREFIX . $clientId] ?? null;
+        if (!is_string($token) || !preg_match('/^[a-f0-9]{64}$/', $token)) {
+            return null;
+        }
+
+        $row = $this->fetchRow(
+            'SELECT * FROM loginverify_device
+              WHERE client_id = :c AND token_hash = :hash AND revoked_at IS NULL AND expires_at > :now',
+            ['c' => $clientId, 'hash' => hash('sha256', $token), 'now' => $this->now()]
+        );
+
+        return $row === [] ? null : $row;
+    }
+
+    private function trustDevice(int $clientId, string $ip, ?string $country, string $source): void
+    {
+        $days = $this->getConfig()['trust_days'];
+        $token = bin2hex(random_bytes(32));
+        $userAgent = substr((string) ($_SERVER['HTTP_USER_AGENT'] ?? ''), 0, 255);
+
+        $this->db()->executeStatement(
+            'INSERT INTO loginverify_device
+                (client_id, token_hash, source, country, first_ip, last_ip, user_agent, last_used_at, expires_at, created_at)
+             VALUES (:c, :hash, :source, :country, :ip, :ip, :ua, :now, :expires, :now)',
+            [
+                'c' => $clientId,
+                'hash' => hash('sha256', $token),
+                'source' => $source,
+                'country' => $country,
+                'ip' => $ip,
+                'ua' => $userAgent,
+                'now' => $this->now(),
+                'expires' => $this->now($days * 86400),
+            ]
+        );
+
+        $this->setTrustCookie($clientId, $token, $days);
+    }
+
+    private function setTrustCookie(int $clientId, string $token, int $days): void
+    {
+        $name = self::COOKIE_PREFIX . $clientId;
+        $_COOKIE[$name] = $token;
+        $this->di['cookie_queue']->queue(
+            $name,
+            $token,
+            time() + $days * 86400,
+            '/',
+            null,
+            defined('SYSTEM_URL') && str_starts_with((string) SYSTEM_URL, 'https://'),
+            true,
+            'Lax',
+        );
+    }
+
+    private function consumeBypass(int $clientId): bool
+    {
+        $id = $this->db()->fetchOne(
+            'SELECT id FROM loginverify_bypass WHERE client_id = :c AND used_at IS NULL AND expires_at > :now ORDER BY id DESC LIMIT 1',
+            ['c' => $clientId, 'now' => $this->now()]
+        );
+        if (!$id) {
+            return false;
+        }
+        $this->db()->executeStatement('UPDATE loginverify_bypass SET used_at = :now WHERE id = :id', ['now' => $this->now(), 'id' => $id]);
+
+        return true;
+    }
+
+    /**
+     * Whether the country appears in the client's sign-ins from before the
+     * cutoff date, or matches the signup address.
+     */
+    private function isKnownCountry(int $clientId, ?string $country, string $before): bool
+    {
+        if ($country === null) {
+            return false;
+        }
+
+        $ips = array_column($this->db()->fetchAllAssociative(
+            'SELECT DISTINCT ip FROM activity_client_history
+              WHERE client_id = :c AND created_at < :before AND ip IS NOT NULL LIMIT 200',
+            ['c' => $clientId, 'before' => $before . ' 00:00:00']
+        ), 'ip');
+        $signupIp = $this->db()->fetchOne('SELECT ip FROM client WHERE id = :c', ['c' => $clientId]);
+        if ($signupIp) {
+            $ips[] = $signupIp;
+        }
+
+        foreach ($ips as $knownIp) {
+            if ($this->countryOf((string) $knownIp) === $country) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    public function countryOf(string $ip): ?string
+    {
+        if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+            return null;
+        }
+
+        try {
+            $isoCode = $this->di['geoip']->get($ip)['country']['iso_code'] ?? null;
+
+            return is_string($isoCode) && $isoCode !== '' ? $isoCode : null;
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function findUndo(string $token): array
+    {
+        $this->ensureSchema();
+        if (!preg_match('/^[a-f0-9]{64}$/', $token)) {
+            throw new InformationException('This link is not valid.');
+        }
+
+        $row = $this->fetchRow(
+            'SELECT * FROM loginverify_email_change WHERE undo_hash = :hash AND undone_at IS NULL AND undo_expires_at > :now',
+            ['hash' => hash('sha256', $token), 'now' => $this->now()]
+        );
+        if ($row === []) {
+            throw new InformationException('This link has expired or was already used. Please contact support.');
+        }
+
+        return $row;
+    }
+
+    public function maskEmail(string $email): string
+    {
+        $at = strrpos($email, '@');
+        if ($at === false) {
+            return '***';
+        }
+        $local = substr($email, 0, $at);
+        $visible = strlen($local) <= 2 ? substr($local, 0, 1) : substr($local, 0, 2);
+
+        return $visible . str_repeat('*', max(3, strlen($local) - strlen($visible))) . substr($email, $at);
+    }
+
+    public function getClient(int $clientId): Client
+    {
+        $client = $this->di['em']->find(Client::class, $clientId);
+        if (!$client instanceof Client) {
+            throw new BaseException('Client not found');
+        }
+
+        return $client;
+    }
+
+    private function db(): Connection
+    {
+        return $this->di['em']->getConnection();
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     *
+     * @return array<string, mixed>
+     */
+    private function fetchRow(string $sql, array $params = []): array
+    {
+        return $this->db()->fetchAssociative($sql, $params) ?: [];
+    }
+
+    private function logEvent(int $clientId, string $event, ?string $ip, ?string $country): void
+    {
+        $this->db()->executeStatement(
+            'INSERT INTO loginverify_event (client_id, event, ip, country, created_at) VALUES (:c, :e, :ip, :country, :now)',
+            ['c' => $clientId, 'e' => $event, 'ip' => $ip, 'country' => $country, 'now' => $this->now()]
+        );
+    }
+
+    private function now(int $offsetSeconds = 0): string
+    {
+        return date('Y-m-d H:i:s', time() + $offsetSeconds);
+    }
+
+    /**
+     * Creates the module's tables that are missing.
+     *
+     * MariaDB commits any open transaction before CREATE TABLE, even
+     * CREATE TABLE IF NOT EXISTS for a table that exists, so each table is
+     * looked up first (which commits nothing) and only created when missing.
+     */
+    public function ensureSchema(): void
+    {
+        $db = $this->db();
+        $missing = array_diff(array_keys(self::TABLES), array_keys(self::$knownTables));
+        if ($missing === []) {
+            return;
+        }
+
+        $schemaManager = $db->createSchemaManager();
+        foreach ($missing as $table) {
+            if (!$schemaManager->tablesExist([$table])) {
+                if ($db->isTransactionActive()) {
+                    throw new \LogicException("Table {$table} is missing and cannot be created inside a transaction.");
+                }
+                $db->executeStatement(self::TABLES[$table]);
+            }
+            self::$knownTables[$table] = true;
+        }
+    }
+
+    private const TABLES = [
+        'loginverify_challenge' => 'CREATE TABLE IF NOT EXISTS loginverify_challenge (
+            id bigint(20) NOT NULL AUTO_INCREMENT,
+            client_id bigint(20) NOT NULL,
+            purpose varchar(20) NOT NULL,
+            code_hash varchar(64) NOT NULL,
+            target_email varchar(255) DEFAULT NULL,
+            ip varchar(45) DEFAULT NULL,
+            country char(2) DEFAULT NULL,
+            attempts int(11) NOT NULL DEFAULT 0,
+            sends int(11) NOT NULL DEFAULT 1,
+            last_sent_at datetime DEFAULT NULL,
+            expires_at datetime NOT NULL,
+            consumed_at datetime DEFAULT NULL,
+            created_at datetime DEFAULT NULL,
+            updated_at datetime DEFAULT NULL,
+            PRIMARY KEY (id),
+            KEY client_purpose_created (client_id, purpose, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+        'loginverify_device' => 'CREATE TABLE IF NOT EXISTS loginverify_device (
+            id bigint(20) NOT NULL AUTO_INCREMENT,
+            client_id bigint(20) NOT NULL,
+            token_hash char(64) NOT NULL,
+            source varchar(20) NOT NULL,
+            country char(2) DEFAULT NULL,
+            first_ip varchar(45) DEFAULT NULL,
+            last_ip varchar(45) DEFAULT NULL,
+            user_agent varchar(255) DEFAULT NULL,
+            last_used_at datetime DEFAULT NULL,
+            expires_at datetime NOT NULL,
+            revoked_at datetime DEFAULT NULL,
+            created_at datetime DEFAULT NULL,
+            PRIMARY KEY (id),
+            UNIQUE KEY token_hash (token_hash),
+            KEY client_id (client_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+        'loginverify_bypass' => 'CREATE TABLE IF NOT EXISTS loginverify_bypass (
+            id bigint(20) NOT NULL AUTO_INCREMENT,
+            client_id bigint(20) NOT NULL,
+            admin_id bigint(20) DEFAULT NULL,
+            expires_at datetime NOT NULL,
+            used_at datetime DEFAULT NULL,
+            created_at datetime DEFAULT NULL,
+            PRIMARY KEY (id),
+            KEY client_id (client_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+        'loginverify_email_change' => 'CREATE TABLE IF NOT EXISTS loginverify_email_change (
+            id bigint(20) NOT NULL AUTO_INCREMENT,
+            client_id bigint(20) NOT NULL,
+            old_email varchar(255) NOT NULL,
+            new_email varchar(255) NOT NULL,
+            undo_hash char(64) NOT NULL,
+            undo_expires_at datetime NOT NULL,
+            undone_at datetime DEFAULT NULL,
+            ip varchar(45) DEFAULT NULL,
+            created_at datetime DEFAULT NULL,
+            updated_at datetime DEFAULT NULL,
+            PRIMARY KEY (id),
+            UNIQUE KEY undo_hash (undo_hash),
+            KEY client_id (client_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+        'loginverify_backup_email' => 'CREATE TABLE IF NOT EXISTS loginverify_backup_email (
+            client_id bigint(20) NOT NULL,
+            email varchar(255) NOT NULL,
+            verified_at datetime DEFAULT NULL,
+            created_at datetime DEFAULT NULL,
+            updated_at datetime DEFAULT NULL,
+            PRIMARY KEY (client_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+        'loginverify_event' => 'CREATE TABLE IF NOT EXISTS loginverify_event (
+            id bigint(20) NOT NULL AUTO_INCREMENT,
+            client_id bigint(20) NOT NULL,
+            event varchar(32) NOT NULL,
+            ip varchar(45) DEFAULT NULL,
+            country char(2) DEFAULT NULL,
+            created_at datetime NOT NULL,
+            PRIMARY KEY (id),
+            KEY event_created (event, created_at),
+            KEY client_created (client_id, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+    ];
+}

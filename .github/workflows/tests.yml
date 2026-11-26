@@ -1,0 +1,51 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  schedule:
+    # Weekly, to notice when FOSSBilling's main branch changes an API the module uses.
+    - cron: '0 6 * * 1'
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out FOSSBilling
+        uses: actions/checkout@v4
+        with:
+          repository: FOSSBilling/FOSSBilling
+          ref: main
+          path: fossbilling
+
+      - name: Check out the module
+        uses: actions/checkout@v4
+        with:
+          path: fossbilling/src/modules/Loginverify
+
+      - name: Set up PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          extensions: intl, pdo_mysql, zip
+          coverage: none
+
+      - name: Install dependencies
+        working-directory: fossbilling
+        run: composer install --no-interaction --no-progress
+
+      - name: Create test configuration
+        working-directory: fossbilling
+        run: php -r '$c = require "src/config-sample.php"; file_put_contents("src/config.php", "<?php\nreturn " . var_export($c, true) . ";\n");'
+
+      - name: Pest
+        working-directory: fossbilling
+        env:
+          APP_ENV: test
+        run: src/vendor/bin/pest --test-directory ../tests --configuration phpunit.xml.dist --ci src/modules/Loginverify/tests
+
+      - name: PHPStan
+        working-directory: fossbilling
+        env:
+          APP_ENV: test
+        run: src/vendor/bin/phpstan analyse --configuration phpstan.neon --memory-limit=1G --no-progress src/modules/Loginverify

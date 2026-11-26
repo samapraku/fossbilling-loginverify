@@ -1,0 +1,18 @@
+{
+  "manifest_version": 1,
+  "type": "module",
+  "id": "loginverify",
+  "name": "Login verification",
+  "version": "1.0.0",
+  "description": "Emails a one-time code when a client signs in from a new browser, and confirms email address changes with a code sent to the new address.",
+  "author": {
+    "name": "Samuel Apraku",
+    "url": "https://github.com/samapraku"
+  },
+  "license": "Apache-2.0",
+  "homepage_url": "https://github.com/samapraku/fossbilling-loginverify",
+  "requires": {
+    "fossbilling": ">0.8.9",
+    "php": ">=8.3"
+  }
+}

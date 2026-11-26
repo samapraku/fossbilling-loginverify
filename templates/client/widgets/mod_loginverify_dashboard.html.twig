@@ -1,0 +1,18 @@
+{% set loginverify_backup = client.loginverify_backup_email_get %}
+<div class="card mb-4">
+    <div class="card-body">
+        <h5 class="card-title">{{ 'Sign-in security'|trans }}</h5>
+        {% if loginverify_backup.required and not loginverify_backup.email %}
+            <div class="alert alert-warning mb-3">
+                {{ 'Your email address is at a domain hosted with us. If that service is ever down, sign-in codes cannot reach you. Add a backup email address with another provider.'|trans }}
+            </div>
+        {% endif %}
+        <p class="card-text">
+            {{ 'When you sign in from a new browser, we email you a one-time code.'|trans }}
+            {% if loginverify_backup.email %}
+                {{ 'Codes also go to your backup address :email.'|trans({':email': loginverify_backup.email}) }}
+            {% endif %}
+        </p>
+        <a class="btn btn-outline-primary" href="{{ 'loginverify'|url }}">{{ 'Manage email and backup address'|trans }}</a>
+    </div>
+</div>

@@ -1,0 +1,239 @@
+{% extends request.ajax ? "layout_blank.html.twig" : "layout_default.html.twig" %}
+
+{% import "macro_functions.html.twig" as mf %}
+
+{% block meta_title %}{{ 'Login verification'|trans }}{% endblock %}
+
+{% set active_menu = 'system' %}
+
+{% block breadcrumbs %}
+    <ul class="breadcrumb">
+        <li class="breadcrumb-item">
+            <a href="{{ '/'|url(area: 'admin') }}">
+                <svg class="icon">
+                    <use href="#home" />
+                </svg>
+            </a>
+        </li>
+        <li class="breadcrumb-item">
+            <a href="{{ 'system'|url(area: 'admin') }}">{{ 'Settings'|trans }}</a>
+        </li>
+        <li class="breadcrumb-item active" aria-current="page">{{ 'Login verification'|trans }}</li>
+    </ul>
+{% endblock %}
+
+{% block content %}
+    {% set params = admin.extension_config_get({ "ext": "mod_loginverify" }) %}
+    {% set mode = params.mode|default('off') %}
+
+    <div class="card mb-3">
+        <div class="card-header">
+            <h3 class="card-title">{{ 'Login verification settings'|trans }}</h3>
+        </div>
+        <form action="{{ 'extension/config_save'|api_url(role: 'admin') }}" {{ fb_api_form({message: 'Settings updated'|trans}) }}>
+            <div class="card-body">
+                <input type="hidden" name="ext" value="mod_loginverify"/>
+
+                <div class="row mb-3">
+                    <label class="col-md-3 col-form-label">{{ 'Mode'|trans }}</label>
+                    <div class="col-md-9">
+                        <label class="form-check">
+                            <input class="form-check-input" type="radio" name="mode" value="off" {% if mode == 'off' %}checked{% endif %}>
+                            <span class="form-check-label"><strong>{{ 'Off'|trans }}</strong> — {{ 'sign-in works with the password alone.'|trans }}</span>
+                        </label>
+                        <label class="form-check">
+                            <input class="form-check-input" type="radio" name="mode" value="monitor" {% if mode == 'monitor' %}checked{% endif %}>
+                            <span class="form-check-label"><strong>{{ 'Monitor'|trans }}</strong> — {{ 'nobody is asked for a code. Browsers signing in from a country the client used before the cutoff date are remembered, and other sign-ins are counted as "would challenge".'|trans }}</span>
+                        </label>
+                        <label class="form-check">
+                            <input class="form-check-input" type="radio" name="mode" value="enforce" {% if mode == 'enforce' %}checked{% endif %}>
+                            <span class="form-check-label"><strong>{{ 'Enforce'|trans }}</strong> — {{ 'sign-ins from a browser that is not remembered need the code emailed to the client.'|trans }}</span>
+                        </label>
+                        <small class="form-hint">{{ 'In Monitor and Enforce, clients can only change their email address with a code sent to the new address.'|trans }}</small>
+                    </div>
+                </div>
+                <div class="row mb-3">
+                    <label class="col-md-3 col-form-label">{{ 'Remember browsers for (days)'|trans }}</label>
+                    <div class="col-md-2">
+                        <input class="form-control" type="number" min="1" max="365" name="trust_days" value="{{ params.trust_days|default(30) }}" required>
+                    </div>
+                </div>
+                <div class="row mb-3">
+                    <label class="col-md-3 col-form-label">{{ 'Known-country cutoff'|trans }}</label>
+                    <div class="col-md-3">
+                        <input class="form-control" type="date" name="known_before" value="{{ params.known_before|default('2024-01-01') }}" required>
+                    </div>
+                    <div class="col-md-6">
+                        <small class="form-hint">{{ 'Monitor mode only remembers browsers in countries seen in a client\'s sign-ins before this date (or at signup). Set it before the first suspicious sign-ins.'|trans }}</small>
+                    </div>
+                </div>
+            </div>
+            <div class="card-footer text-end">
+                <button class="btn btn-primary" type="submit">{{ 'Update'|trans }}</button>
+            </div>
+        </form>
+    </div>
+
+    <div class="card mb-3">
+        <div class="card-header">
+            <h3 class="card-title">{{ 'Activity'|trans }}</h3>
+        </div>
+        <div class="table-responsive">
+            <table class="table card-table table-vcenter table-striped">
+                <thead>
+                <tr>
+                    <th>{{ 'Event'|trans }}</th>
+                    <th class="text-end">{{ 'Last 24 hours'|trans }}</th>
+                    <th class="text-end">{{ 'Last 7 days'|trans }}</th>
+                    <th class="text-end">{{ 'Clients (7 days)'|trans }}</th>
+                </tr>
+                </thead>
+                <tbody>
+                {% for row in admin.loginverify_stats %}
+                    <tr>
+                        <td><code>{{ row.event }}</code></td>
+                        <td class="text-end">{{ row.last_24h }}</td>
+                        <td class="text-end">{{ row.last_7d }}</td>
+                        <td class="text-end">{{ row.clients_7d }}</td>
+                    </tr>
+                {% else %}
+                    <tr><td colspan="4" class="text-muted">{{ 'No activity yet.'|trans }}</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="card mb-3">
+        <div class="card-header">
+            <h3 class="card-title">{{ 'Codes sent but never entered (7 days)'|trans }}</h3>
+        </div>
+        <div class="card-body">
+            <p class="text-muted mb-0">{{ 'Sign-in codes that expired or were guessed wrong five times. Whoever asked for them had the right password: unless the client explains it (check the countries), treat the password as stolen and reset it.'|trans }}</p>
+        </div>
+        <div class="table-responsive">
+            <table class="table card-table table-vcenter table-striped">
+                <thead>
+                <tr>
+                    <th>{{ 'Client'|trans }}</th>
+                    <th>{{ 'Countries'|trans }}</th>
+                    <th class="text-end">{{ 'Codes sent'|trans }}</th>
+                    <th>{{ 'Last sent'|trans }}</th>
+                </tr>
+                </thead>
+                <tbody>
+                {% for row in admin.loginverify_unverified %}
+                    <tr>
+                        <td><a href="{{ ('client/manage/' ~ row.client_id)|url(area: 'admin') }}">#{{ row.client_id }} {{ row.email }}</a></td>
+                        <td>{{ row.countries }}</td>
+                        <td class="text-end">{{ row.codes_sent }}</td>
+                        <td>{{ row.last_sent|format_datetime }}</td>
+                    </tr>
+                {% else %}
+                    <tr><td colspan="4" class="text-muted">{{ 'None.'|trans }}</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="card mb-3">
+        <div class="card-header">
+            <h3 class="card-title">{{ 'Client tools'|trans }}</h3>
+        </div>
+        <div class="card-body">
+            <form method="get" action="{{ 'extension/settings/loginverify'|url(area: 'admin') }}" class="row g-2 mb-3">
+                <div class="col-md-3">
+                    <input class="form-control" type="number" name="client_id" value="{{ request.client_id }}" placeholder="{{ 'Client ID'|trans }}" required>
+                </div>
+                <div class="col-auto">
+                    <button class="btn btn-secondary" type="submit">{{ 'Show remembered browsers'|trans }}</button>
+                </div>
+            </form>
+
+            {% if request.client_id %}
+                <div class="d-flex gap-2 mb-3">
+                    <form action="{{ 'loginverify/bypass'|api_url(role: 'admin') }}" {{ fb_api_form({message: 'The client\'s next sign-in in the next 24 hours will not need a code.'|trans}) }}>
+                        <input type="hidden" name="client_id" value="{{ request.client_id }}"/>
+                        <input type="hidden" name="hours" value="24"/>
+                        <button class="btn btn-warning" type="submit">{{ 'Allow next sign-in without code (24 h)'|trans }}</button>
+                    </form>
+                    <form action="{{ 'loginverify/devices_revoke_all'|api_url(role: 'admin') }}" {{ fb_api_form({reload: true}) }}>
+                        <input type="hidden" name="client_id" value="{{ request.client_id }}"/>
+                        <button class="btn btn-danger" type="submit">{{ 'Forget all remembered browsers'|trans }}</button>
+                    </form>
+                </div>
+                <p class="text-muted">{{ 'Only allow a sign-in without code after checking the client\'s identity, for example a recent payment reference or the hosting username.'|trans }}</p>
+
+                {% set backup = admin.loginverify_backup_email({ 'client_id': request.client_id }) %}
+                <div class="mb-3">
+                    <strong>{{ 'Backup email for sign-in codes'|trans }}:</strong>
+                    {% if backup.email %}
+                        {{ backup.email }}
+                        <a class="btn btn-sm ms-2"
+                           href="{{ 'loginverify/backup_email_remove'|api_url(role: 'admin', query: { client_id: request.client_id }) }}"
+                           {{ fb_api_link({ modal: {type: 'confirm', title: 'Remove the backup email address?'|trans}, reload: true }) }}>{{ 'Remove'|trans }}</a>
+                    {% else %}
+                        <span class="text-secondary">{{ 'none'|trans }}</span>
+                    {% endif %}
+                    {% if backup.required and not backup.email %}
+                        <span class="badge bg-warning text-dark ms-2">{{ 'Required: the client\'s email is hosted with us'|trans }}</span>
+                    {% endif %}
+                </div>
+
+                <div class="table-responsive">
+                    <table class="table table-vcenter table-striped">
+                        <thead>
+                        <tr>
+                            <th>{{ 'Added'|trans }}</th>
+                            <th>{{ 'How'|trans }}</th>
+                            <th>{{ 'Country'|trans }}</th>
+                            <th>{{ 'First / last IP'|trans }}</th>
+                            <th>{{ 'Last used'|trans }}</th>
+                            <th>{{ 'Status'|trans }}</th>
+                            <th></th>
+                        </tr>
+                        </thead>
+                        <tbody>
+                        {% for device in admin.loginverify_devices({ 'client_id': request.client_id }) %}
+                            <tr>
+                                <td>{{ device.created_at|format_datetime }}</td>
+                                <td>{{ device.source }}</td>
+                                <td>{{ device.country|default('?') }}</td>
+                                <td>{{ device.first_ip }} / {{ device.last_ip }}<br><small class="text-muted">{{ device.user_agent|slice(0, 70) }}</small></td>
+                                <td>{{ device.last_used_at|format_datetime }}</td>
+                                <td>
+                                    {% if device.revoked_at %}{{ 'Forgotten'|trans }}
+                                    {% elseif date(device.expires_at) < date() %}{{ 'Expired'|trans }}
+                                    {% else %}{{ 'Active'|trans }}{% endif %}
+                                </td>
+                                <td>
+                                    {% if not device.revoked_at %}
+                                        <a class="btn btn-sm"
+                                           href="{{ 'loginverify/device_revoke'|api_url(role: 'admin', query: { id: device.id }) }}"
+                                           {{ fb_api_link({ modal: {type: 'confirm', title: 'Are you sure?'|trans}, reload: true }) }}>{{ 'Forget'|trans }}</a>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                        {% else %}
+                            <tr><td colspan="7" class="text-muted">{{ 'No remembered browsers.'|trans }}</td></tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            {% endif %}
+        </div>
+    </div>
+
+    <div class="card mb-3">
+        <div class="card-header">
+            <h3 class="card-title">{{ 'Sign out all clients'|trans }}</h3>
+        </div>
+        <div class="card-body">
+            <p>{{ 'Ends every client session. Use it right after switching to Enforce, so that sessions opened with stolen passwords before the switch do not stay open.'|trans }}</p>
+            <a class="btn btn-danger"
+               href="{{ 'loginverify/sign_out_all_clients'|api_url(role: 'admin') }}"
+               {{ fb_api_link({ modal: {type: 'confirm', title: 'Sign every client out now?'|trans}, message: 'All clients were signed out.'|trans }) }}>{{ 'Sign out all clients'|trans }}</a>
+        </div>
+    </div>
+{% endblock %}
