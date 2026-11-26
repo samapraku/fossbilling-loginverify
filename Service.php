@@ -466,14 +466,9 @@ class Service implements InjectionAwareInterface, ProviderInterface
         $country = $this->countryOf($ip);
         $this->createChallenge((int) $client->getId(), self::PURPOSE_EMAIL_CHANGE, $code, $ip, $country, $newEmail);
 
-        $this->di['mod_service']('email')->sendTemplate([
-            'code' => 'mod_loginverify_email_change_code',
-            'to' => $newEmail,
-            'to_name' => $client->getFullName(),
-            'c' => ['first_name' => $client->getFirstName(), 'last_name' => $client->getLastName()],
+        $this->sendSecretEmail('mod_loginverify_email_change_code', $client, $newEmail, [
             'verification_code' => $code,
             'minutes' => intdiv(self::CODE_TTL_SECONDS, 60),
-            'send_now' => true,
         ]);
         $this->logEvent((int) $client->getId(), 'email_change_requested', $ip, $country);
 
@@ -527,16 +522,11 @@ class Service implements InjectionAwareInterface, ProviderInterface
             ]
         );
 
-        $this->di['mod_service']('email')->sendTemplate([
-            'code' => 'mod_loginverify_email_changed',
-            'to' => $oldEmail,
-            'to_name' => $client->getFullName(),
-            'c' => ['first_name' => $client->getFirstName(), 'last_name' => $client->getLastName()],
+        $this->sendSecretEmail('mod_loginverify_email_changed', $client, $oldEmail, [
             'new_email' => $this->maskEmail($newEmail),
             'undo_url' => $this->di['url']->link('loginverify/undo/' . $undoToken),
             'undo_days' => self::UNDO_TTL_DAYS,
             'ip' => $ip,
-            'send_now' => true,
         ]);
 
         $this->logEvent((int) $client->getId(), 'email_changed', $ip, $this->countryOf($ip));
@@ -665,14 +655,9 @@ class Service implements InjectionAwareInterface, ProviderInterface
         $country = $this->countryOf($ip);
         $this->createChallenge((int) $client->getId(), self::PURPOSE_BACKUP_EMAIL, $code, $ip, $country, $backupEmail);
 
-        $this->di['mod_service']('email')->sendTemplate([
-            'code' => 'mod_loginverify_backup_email_code',
-            'to' => $backupEmail,
-            'to_name' => $client->getFullName(),
-            'c' => ['first_name' => $client->getFirstName(), 'last_name' => $client->getLastName()],
+        $this->sendSecretEmail('mod_loginverify_backup_email_code', $client, $backupEmail, [
             'verification_code' => $code,
             'minutes' => intdiv(self::CODE_TTL_SECONDS, 60),
-            'send_now' => true,
         ]);
         $this->logEvent((int) $client->getId(), 'backup_email_requested', $ip, $country);
 
@@ -974,28 +959,68 @@ class Service implements InjectionAwareInterface, ProviderInterface
     private function sendLoginCode(int $clientId, string $code, string $ip, ?string $country): void
     {
         $vars = [
-            'code' => 'mod_loginverify_code',
             'verification_code' => $code,
             'minutes' => intdiv(self::CODE_TTL_SECONDS, 60),
             'ip' => $ip,
             'country' => $country ?? 'unknown',
             'requested_at' => gmdate('Y-m-d H:i') . ' UTC',
-            'send_now' => true,
         ];
-        $email = $this->di['mod_service']('email');
-        $email->sendTemplate($vars + ['to_client' => $clientId]);
+        $client = $this->getClient($clientId);
+        $this->sendSecretEmail('mod_loginverify_code', $client, (string) $client->getEmail(), $vars);
 
         // Also to the backup address, which reaches the client when the
         // primary one is down, e.g. because it is hosted on the service the
         // client needs to sign in to restore.
         $backup = $this->getBackupEmail($clientId);
         if ($backup !== null) {
-            $client = $this->getClient($clientId);
-            $email->sendTemplate($vars + [
-                'to' => $backup,
-                'to_name' => $client->getFullName(),
-                'c' => ['first_name' => $client->getFirstName(), 'last_name' => $client->getLastName()],
-            ]);
+            $this->sendSecretEmail('mod_loginverify_code', $client, $backup, $vars);
+        }
+    }
+
+    /**
+     * Sends an email that carries a code or an undo link.
+     *
+     * Codes and undo tokens are stored only as hashes, so a readable copy in
+     * the email history, the email queue or a BCC mailbox would undo that.
+     * The Email module keeps those copies of every email except its own fixed
+     * list of secret templates. So the module renders its template itself
+     * (staff edits to the template still apply) and hands the result to
+     * sendMail() as a sensitive delivery: sent at once, never queued, logged
+     * or BCC'd. If sending fails, the client asks for a new code.
+     *
+     * @param array<string, mixed> $vars
+     */
+    private function sendSecretEmail(string $code, Client $client, string $to, array $vars): void
+    {
+        $email = $this->di['mod_service']('email');
+        $templates = $email->getTemplateRepository();
+        $template = $templates->findOneByActionCode($code);
+        if ($template === null) {
+            // Creates the records of the installed modules' email templates.
+            $email->templateBatchGenerate();
+            $template = $templates->findOneByActionCode($code);
+        }
+        if ($template === null) {
+            throw new BaseException('The :code email template is missing.', [':code' => $code]);
+        }
+        if (!$template->isEnabled()) {
+            return;
+        }
+
+        $vars['c'] = ['first_name' => $client->getFirstName(), 'last_name' => $client->getLastName()];
+        $timezone = $client->getTimezone() ?: null;
+        $locale = $client->getLang() ?: null;
+        $system = $this->di['mod_service']('system');
+        $subject = $system->renderEmailSubjectString((string) $template->getSubject(), $vars, $timezone, $locale, protectErrors: true);
+        $content = $system->renderEmailTplString((string) $template->getContent(), $vars, $timezone, $locale, protectErrors: true);
+
+        $settings = $this->di['mod']('email')->getConfig();
+        $from = ($settings['from_email'] ?? '') ?: $system->getParamValue('company_email');
+        $fromName = ($settings['from_name'] ?? '') ?: $system->getParamValue('company_name');
+
+        $sent = $email->sendMail($to, $from, $subject, $content, $client->getFullName(), $fromName, $client->getId(), null, true, false, null, sensitiveDelivery: true);
+        if (!$sent) {
+            $this->di['logger']->warning('Could not send the {template} email for client #{client_id}', ['template' => $code, 'client_id' => $client->getId()]);
         }
     }
 

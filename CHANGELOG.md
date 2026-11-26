@@ -13,3 +13,5 @@ First public release, ported to FOSSBilling's typed events, widget slots and
   a domain hosted on the installation.
 - Staff tools: activity, unverified codes, remembered browsers, one-time bypass
   and signing all clients out.
+- Codes and undo links are kept out of the email queue, the email history and
+  BCC copies.

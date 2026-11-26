@@ -27,6 +27,7 @@ function loginverify_service(array $config = [], array $services = [], ?Client $
 {
     $di = container();
     $di['mod_config'] = $di->protect(fn (string $name): array => $config);
+    $di['mod'] = $di->protect(fn (string $name): object => Mockery::mock()->shouldReceive('getConfig')->andReturn([])->getMock());
 
     $dbal = Mockery::mock(Doctrine\DBAL\Connection::class)->shouldIgnoreMissing();
     $dbal->shouldReceive('fetchAssociative')->andReturn(false)->byDefault();
@@ -51,6 +52,43 @@ function loginverify_service(array $config = [], array $services = [], ?Client $
     $service->setDi($di);
 
     return [$service, $di, $dbal];
+}
+
+/**
+ * Email and System services that render a template to its variables and
+ * record each sendMail() call in $sent.
+ *
+ * @return array<string, object> services for loginverify_service()
+ */
+function loginverify_mailer(array &$sent, bool $templateExists = true, bool $enabled = true): array
+{
+    $template = Mockery::mock();
+    $template->shouldReceive('isEnabled')->andReturn($enabled);
+    $template->shouldReceive('getSubject')->andReturn('subject');
+    $template->shouldReceive('getContent')->andReturn('content');
+
+    $templates = Mockery::mock();
+    $email = Mockery::mock();
+    $email->shouldReceive('getTemplateRepository')->andReturn($templates);
+    if ($templateExists) {
+        $templates->shouldReceive('findOneByActionCode')->andReturn($template);
+    } else {
+        $templates->shouldReceive('findOneByActionCode')->andReturn(null, $template);
+        $email->shouldReceive('templateBatchGenerate')->once()->andReturn(true);
+    }
+    $email->shouldReceive('sendMail')->andReturnUsing(function (...$args) use (&$sent): bool {
+        $sent[] = $args;
+
+        return true;
+    });
+    $email->shouldNotReceive('sendTemplate');
+
+    $system = Mockery::mock();
+    $system->shouldReceive('renderEmailSubjectString')->andReturnUsing(fn (string $tpl, array $vars, mixed ...$options): string => $tpl . ' ' . json_encode($vars));
+    $system->shouldReceive('renderEmailTplString')->andReturnUsing(fn (string $tpl, array $vars, mixed ...$options): string => $tpl . ' ' . json_encode($vars));
+    $system->shouldReceive('getParamValue')->andReturn('company@example.com');
+
+    return ['email' => $email, 'system' => $system];
 }
 
 function loginverify_client(string $email = 'client@example.com'): Client
@@ -90,11 +128,8 @@ test('sign-in is not touched when the module is off', function (): void {
 });
 
 test('enforce mode holds a sign-in from an unknown browser until the emailed code is entered', function (): void {
-    $email = Mockery::mock();
-    $email->shouldReceive('sendTemplate')->once()->withArgs(fn (array $data): bool => $data['code'] === 'mod_loginverify_code'
-        && $data['to_client'] === 7
-        && preg_match('/^\d{6}$/', $data['verification_code']) === 1);
-    [$service, $di] = loginverify_service(['mode' => 'enforce'], ['email' => $email], loginverify_client('someone@example.com'));
+    $sent = [];
+    [$service, $di] = loginverify_service(['mode' => 'enforce'], loginverify_mailer($sent), loginverify_client('someone@example.com'));
     $di['session']->shouldReceive('set')->once()->with(Service::SESSION_PENDING, ['client_id' => 7, 'challenge_id' => 1]);
 
     try {
@@ -104,18 +139,49 @@ test('enforce mode holds a sign-in from an unknown browser until the emailed cod
         expect($e->getCode())->toBe(Service::ERROR_CODE_REQUIRED)
             ->and($e->getMessage())->toContain('so*****@example.com');
     }
+    expect($sent)->toHaveCount(1)
+        ->and($sent[0][0])->toBe('someone@example.com')
+        ->and($sent[0][3])->toMatch('/"verification_code":"\\d{6}"/');
+});
+
+test('code emails are sent as sensitive deliveries, kept out of the queue, history and BCC', function (): void {
+    $sent = [];
+    [$service] = loginverify_service(['mode' => 'enforce'], loginverify_mailer($sent));
+
+    expect(fn () => $service->checkLogin(7, '203.0.113.5'))->toThrow(InformationException::class);
+    // to, from, subject, content, to name, from name, client id, admin id, send now, throw, attachment, sensitive
+    expect($sent[0][1])->toBe('company@example.com')
+        ->and($sent[0][6])->toBe(7)
+        ->and($sent[0][8])->toBeTrue()
+        ->and($sent[0]['sensitiveDelivery'])->toBeTrue();
+});
+
+test('a missing code email template is created from the module file before sending', function (): void {
+    $sent = [];
+    [$service] = loginverify_service(['mode' => 'enforce'], loginverify_mailer($sent, templateExists: false));
+
+    expect(fn () => $service->checkLogin(7, '203.0.113.5'))->toThrow(InformationException::class);
+    expect($sent)->toHaveCount(1);
+});
+
+test('no code email goes out when staff disabled its template', function (): void {
+    $sent = [];
+    [$service] = loginverify_service(['mode' => 'enforce'], loginverify_mailer($sent, enabled: false));
+
+    expect(fn () => $service->checkLogin(7, '203.0.113.5'))->toThrow(InformationException::class);
+    expect($sent)->toBe([]);
 });
 
 test('enforce mode stops emailing codes once the hourly cap for the account is reached', function (): void {
-    $email = Mockery::mock();
-    $email->shouldNotReceive('sendTemplate');
-    [$service, , $dbal] = loginverify_service(['mode' => 'enforce'], ['email' => $email]);
+    $sent = [];
+    [$service, , $dbal] = loginverify_service(['mode' => 'enforce'], loginverify_mailer($sent));
     $dbal->shouldReceive('fetchOne')->andReturnUsing(fn (string $sql): mixed => str_contains($sql, 'SUM(sends)')
         ? (string) Service::MAX_LOGIN_CODES_PER_HOUR
         : false);
 
     expect(fn () => $service->checkLogin(7, '203.0.113.5'))
         ->toThrow(InformationException::class, 'Too many sign-in attempts');
+    expect($sent)->toBe([]);
 });
 
 test('monitor mode never holds a sign-in', function (): void {
@@ -247,17 +313,16 @@ test('a backup address must be elsewhere and different from the main one', funct
 ]);
 
 test('sign-in codes also go to the backup address', function (): void {
-    $email = Mockery::mock();
-    $email->shouldReceive('sendTemplate')->once()->withArgs(fn (array $data): bool => ($data['to_client'] ?? null) === 7);
-    $email->shouldReceive('sendTemplate')->once()->withArgs(fn (array $data): bool => ($data['to'] ?? null) === 'someone2@example.com'
-        && $data['code'] === 'mod_loginverify_code');
-    [$service, , $dbal] = loginverify_service(['mode' => 'enforce'], ['email' => $email], loginverify_client('someone@example.com'));
+    $sent = [];
+    [$service, , $dbal] = loginverify_service(['mode' => 'enforce'], loginverify_mailer($sent), loginverify_client('someone@example.com'));
     $dbal->shouldReceive('fetchOne')->andReturnUsing(fn (string $sql): mixed => str_contains($sql, 'loginverify_backup_email')
         ? 'someone2@example.com'
         : false);
 
     expect(fn () => $service->checkLogin(7, '203.0.113.5'))
         ->toThrow(InformationException::class, 'so*****@example.com and so******@example.com');
+    expect(array_column($sent, 0))->toBe(['someone@example.com', 'someone2@example.com'])
+        ->and(array_column($sent, 'sensitiveDelivery'))->toBe([true, true]);
 });
 
 test('signing all clients out ends client sessions only', function (): void {

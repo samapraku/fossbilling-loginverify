@@ -87,6 +87,11 @@ login verification**.
   seconds between resends. Each code is valid for 10 minutes and allows 5
   attempts.
 - Changing or resetting the password forgets all remembered browsers.
+- Emails that carry a code or an undo link are sent at once and never queued,
+  kept in the email history or copied to the BCC address. They are still
+  editable under **Settings → Email templates**. If one fails to send, the
+  client asks for a new code. The notice that a backup address was added or
+  removed has no secret in it and appears in the history as usual.
 
 ## Known limitations
 
@@ -94,10 +99,6 @@ login verification**.
   key logins, so a client's API key still works without a code. If your clients
   don't use API keys, you lose nothing; otherwise, treat a client's API key as a
   password.
-- **Codes appear in the email history.** FOSSBilling keeps sensitive emails out
-  of the email history only for a fixed list of its own templates. The
-  module's codes are sent immediately rather than queued, but a copy stays in
-  the client's email history.
 - **Only the default login form shows the code step.** Other sign-in forms (for
   example an embedded one) show the error message, and the client finishes on
   the sign-in page, which opens on the code step.
