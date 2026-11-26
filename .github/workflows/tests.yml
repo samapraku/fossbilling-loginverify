@@ -12,14 +12,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out FOSSBilling
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           repository: FOSSBilling/FOSSBilling
           ref: main
           path: fossbilling
 
       - name: Check out the module
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           path: fossbilling/src/modules/Loginverify
 
