@@ -191,7 +191,10 @@ class Service implements InjectionAwareInterface, ProviderInterface
      */
 
     /**
-     * @return array{mode: string, trust_days: int, known_before: string}
+     * from_email and from_name are empty when the module's emails go out
+     * with the sender from the email settings.
+     *
+     * @return array{mode: string, trust_days: int, known_before: string, from_email: string, from_name: string}
      */
     public function getConfig(): array
     {
@@ -207,10 +210,35 @@ class Service implements InjectionAwareInterface, ProviderInterface
             $knownBefore = '2024-01-01';
         }
 
+        $fromEmail = trim((string) ($config['from_email'] ?? ''));
+        if ($fromEmail !== '' && filter_var($fromEmail, FILTER_VALIDATE_EMAIL) === false) {
+            $fromEmail = '';
+        }
+
         return [
             'mode' => $mode,
             'trust_days' => max(1, min(365, (int) ($config['trust_days'] ?? 30))),
             'known_before' => $knownBefore,
+            'from_email' => $fromEmail,
+            'from_name' => trim((string) ($config['from_name'] ?? '')),
+        ];
+    }
+
+    /**
+     * The sender of the module's emails: the one set in its settings, or the
+     * email settings' sender, or the company's address and name.
+     *
+     * @return array{email: string, name: string}
+     */
+    private function sender(): array
+    {
+        $config = $this->getConfig();
+        $settings = $this->di['mod']('email')->getConfig();
+        $system = $this->di['mod_service']('system');
+
+        return [
+            'email' => $config['from_email'] ?: (($settings['from_email'] ?? '') ?: (string) $system->getParamValue('company_email')),
+            'name' => $config['from_name'] ?: (($settings['from_name'] ?? '') ?: (string) $system->getParamValue('company_name')),
         ];
     }
 
@@ -739,8 +767,11 @@ class Service implements InjectionAwareInterface, ProviderInterface
      */
     private function notifyBackupEmailChange(Client $client, string $backupEmail, bool $added, string $ip): void
     {
+        $sender = $this->sender();
         $this->di['mod_service']('email')->sendTemplate([
             'code' => 'mod_loginverify_backup_email_changed',
+            'from' => $sender['email'],
+            'from_name' => $sender['name'],
             'to_client' => $client->getId(),
             'backup_email' => $this->maskEmail($backupEmail),
             'added' => $added,
@@ -790,6 +821,86 @@ class Service implements InjectionAwareInterface, ProviderInterface
         );
         $this->logEvent($clientId, 'bypass_granted', null, null);
         $this->di['logger']->info('Granted login verification bypass for client #{client_id} for {hours} hours', ['client_id' => $clientId, 'hours' => $hours]);
+
+        return true;
+    }
+
+    /**
+     * The client ID for what staff typed: a client ID or the client's email.
+     */
+    public function findClientId(string $idOrEmail): int
+    {
+        $idOrEmail = trim($idOrEmail);
+        if (ctype_digit($idOrEmail)) {
+            $this->getClient((int) $idOrEmail);
+
+            return (int) $idOrEmail;
+        }
+
+        $id = $this->db()->fetchOne('SELECT id FROM client WHERE email = :e', ['e' => $idOrEmail]);
+        if (!$id) {
+            throw new InformationException('No client has the email address :email', [':email' => $idOrEmail]);
+        }
+
+        return (int) $id;
+    }
+
+    /**
+     * Bypasses granted in the last 30 days, newest first, with their state:
+     * waiting (the next sign-in will not need a code), used, or ended
+     * (expired or cancelled before it was used).
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function getBypasses(): array
+    {
+        $this->ensureSchema();
+
+        $rows = $this->db()->fetchAllAssociative(
+            'SELECT b.id, b.client_id, c.email, CONCAT_WS(\' \', c.first_name, c.last_name) AS client_name,
+                    a.name AS admin_name, b.created_at, b.expires_at, b.used_at
+               FROM loginverify_bypass b
+               LEFT JOIN client c ON c.id = b.client_id
+               LEFT JOIN admin a ON a.id = b.admin_id
+              WHERE b.created_at > :since
+              ORDER BY b.id DESC LIMIT 100',
+            ['since' => $this->now(-30 * 86400)]
+        );
+
+        $now = $this->now();
+        foreach ($rows as &$row) {
+            $row['status'] = match (true) {
+                $row['used_at'] !== null => 'used',
+                (string) $row['expires_at'] > $now => 'waiting',
+                default => 'ended',
+            };
+        }
+        unset($row);
+
+        return $rows;
+    }
+
+    /**
+     * Ends a bypass that was not used yet, e.g. one granted to the wrong client.
+     */
+    public function cancelBypass(int $bypassId): bool
+    {
+        $this->ensureSchema();
+
+        $clientId = $this->db()->fetchOne(
+            'SELECT client_id FROM loginverify_bypass WHERE id = :id AND used_at IS NULL AND expires_at > :now',
+            ['id' => $bypassId, 'now' => $this->now()]
+        );
+        if (!$clientId) {
+            throw new InformationException('The bypass was already used or has ended');
+        }
+
+        $this->db()->executeStatement(
+            'UPDATE loginverify_bypass SET expires_at = :now WHERE id = :id',
+            ['now' => $this->now(), 'id' => $bypassId]
+        );
+        $this->logEvent((int) $clientId, 'bypass_cancelled', null, null);
+        $this->di['logger']->info('Cancelled login verification bypass #{bypass_id} for client #{client_id}', ['bypass_id' => $bypassId, 'client_id' => $clientId]);
 
         return true;
     }
@@ -1014,11 +1125,9 @@ class Service implements InjectionAwareInterface, ProviderInterface
         $subject = $system->renderEmailSubjectString((string) $template->getSubject(), $vars, $timezone, $locale, protectErrors: true);
         $content = $system->renderEmailTplString((string) $template->getContent(), $vars, $timezone, $locale, protectErrors: true);
 
-        $settings = $this->di['mod']('email')->getConfig();
-        $from = ($settings['from_email'] ?? '') ?: $system->getParamValue('company_email');
-        $fromName = ($settings['from_name'] ?? '') ?: $system->getParamValue('company_name');
+        $sender = $this->sender();
 
-        $sent = $email->sendMail($to, $from, $subject, $content, $client->getFullName(), $fromName, $client->getId(), null, true, false, null, sensitiveDelivery: true);
+        $sent = $email->sendMail($to, $sender['email'], $subject, $content, $client->getFullName(), $sender['name'], $client->getId(), null, true, false, null, sensitiveDelivery: true);
         if (!$sent) {
             $this->di['logger']->warning('Could not send the {template} email for client #{client_id}', ['template' => $code, 'client_id' => $client->getId()]);
         }

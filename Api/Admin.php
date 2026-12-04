@@ -46,18 +46,51 @@ class Admin extends \FOSSBilling\Core\Api\AbstractApi
     /**
      * Let a client's next sign-in through without a code.
      *
-     * @optional int $hours - how long the bypass stays usable. Default 24
-     *
      * @param array<string, mixed> $data
+     *                                   - int    $client_id - the client, or:
+     *                                   - string $client    - the client's ID or email address
+     *                                   - int    $hours     - optional; how long the bypass stays usable. Default 24
      */
     public function bypass(array $data): bool
     {
         $this->checkPermissions('loginverify', 'manage');
-        $this->di['validator']->checkRequiredParamsForArray(['client_id' => 'Client ID required'], $data);
+        $client = trim((string) ($data['client_id'] ?? $data['client'] ?? ''));
+        if ($client === '') {
+            throw new \FOSSBilling\Core\Exception\InformationException('Enter the client ID or email address');
+        }
         $admin = $this->getIdentity();
         $adminId = $admin instanceof \Box\Mod\Staff\Entity\Admin ? (int) $admin->getId() : null;
+        $service = $this->getService();
 
-        return $this->getService()->grantBypass((int) $data['client_id'], (int) ($data['hours'] ?? 24), $adminId);
+        return $service->grantBypass($service->findClientId($client), (int) ($data['hours'] ?? 24), $adminId);
+    }
+
+    /**
+     * Bypasses granted in the last 30 days and whether each is still waiting,
+     * used or ended.
+     *
+     * @param array<string, mixed> $data
+     *
+     * @return list<array<string, mixed>>
+     */
+    public function bypasses(array $data): array
+    {
+        $this->checkPermissions('loginverify', 'view');
+
+        return $this->getService()->getBypasses();
+    }
+
+    /**
+     * Cancel a bypass that was not used yet.
+     *
+     * @param array<string, mixed> $data
+     */
+    public function bypass_cancel(array $data): bool
+    {
+        $this->checkPermissions('loginverify', 'manage');
+        $this->di['validator']->checkRequiredParamsForArray(['id' => 'Bypass ID required'], $data);
+
+        return $this->getService()->cancelBypass((int) $data['id']);
     }
 
     /**

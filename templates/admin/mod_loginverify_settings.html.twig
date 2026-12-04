@@ -26,6 +26,71 @@
     {% set params = admin.extension_config_get({ "ext": "mod_loginverify" }) %}
     {% set mode = params.mode|default('off') %}
 
+    <div class="card mb-3" id="bypass">
+        <div class="card-header">
+            <h3 class="card-title">{{ 'Allow a sign-in without code'|trans }}</h3>
+        </div>
+        <div class="card-body">
+            <p class="text-muted">{{ 'For a client who cannot receive the code. The client\'s next sign-in within the chosen time does not need a code, and that browser is remembered. Only do this after checking the client\'s identity, for example a recent payment reference or the hosting username.'|trans }}</p>
+            <form action="{{ 'loginverify/bypass'|api_url(role: 'admin') }}" {{ fb_api_form({message: 'The client\'s next sign-in will not need a code.'|trans, reload: true}) }} class="row g-2">
+                <div class="col-md-4">
+                    <input class="form-control" type="text" name="client" value="{{ request.client_id }}" placeholder="{{ 'Client ID or email address'|trans }}" required>
+                </div>
+                <div class="col-md-2">
+                    <select class="form-select" name="hours" aria-label="{{ 'Valid for'|trans }}">
+                        <option value="1">{{ 'Valid for 1 hour'|trans }}</option>
+                        <option value="24" selected>{{ 'Valid for 24 hours'|trans }}</option>
+                        <option value="72">{{ 'Valid for 3 days'|trans }}</option>
+                        <option value="168">{{ 'Valid for 7 days'|trans }}</option>
+                    </select>
+                </div>
+                <div class="col-auto">
+                    <button class="btn btn-warning" type="submit">{{ 'Allow next sign-in without code'|trans }}</button>
+                </div>
+            </form>
+        </div>
+        <div class="table-responsive">
+            <table class="table card-table table-vcenter table-striped">
+                <thead>
+                <tr>
+                    <th>{{ 'Client'|trans }}</th>
+                    <th>{{ 'Granted'|trans }}</th>
+                    <th>{{ 'By'|trans }}</th>
+                    <th>{{ 'Status'|trans }}</th>
+                    <th></th>
+                </tr>
+                </thead>
+                <tbody>
+                {% for bypass in admin.loginverify_bypasses %}
+                    <tr>
+                        <td><a href="{{ ('client/manage/' ~ bypass.client_id)|url(area: 'admin') }}">#{{ bypass.client_id }} {{ bypass.client_name }}</a><br><small class="text-muted">{{ bypass.email }}</small></td>
+                        <td>{{ bypass.created_at|format_datetime }}</td>
+                        <td>{{ bypass.admin_name|default('—') }}</td>
+                        <td>
+                            {% if bypass.status == 'waiting' %}
+                                <span class="badge bg-warning text-dark">{{ 'Waiting'|trans }}</span> <small class="text-muted">{{ 'until'|trans }} {{ bypass.expires_at|format_datetime }}</small>
+                            {% elseif bypass.status == 'used' %}
+                                <span class="badge bg-success">{{ 'Used'|trans }}</span> <small class="text-muted">{{ bypass.used_at|format_datetime }}</small>
+                            {% else %}
+                                <span class="badge bg-secondary">{{ 'Ended unused'|trans }}</span> <small class="text-muted">{{ bypass.expires_at|format_datetime }}</small>
+                            {% endif %}
+                        </td>
+                        <td class="text-end">
+                            {% if bypass.status == 'waiting' %}
+                                <a class="btn btn-sm"
+                                   href="{{ 'loginverify/bypass_cancel'|api_url(role: 'admin', query: { id: bypass.id }) }}"
+                                   {{ fb_api_link({ modal: {type: 'confirm', title: 'Cancel this bypass?'|trans}, reload: true }) }}>{{ 'Cancel'|trans }}</a>
+                            {% endif %}
+                        </td>
+                    </tr>
+                {% else %}
+                    <tr><td colspan="5" class="text-muted">{{ 'No bypasses in the last 30 days.'|trans }}</td></tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
     <div class="card mb-3">
         <div class="card-header">
             <h3 class="card-title">{{ 'Login verification settings'|trans }}</h3>
@@ -65,6 +130,21 @@
                     </div>
                     <div class="col-md-6">
                         <small class="form-hint">{{ 'Monitor mode only remembers browsers in countries seen in a client\'s sign-ins before this date (or at signup). Set it before the first suspicious sign-ins.'|trans }}</small>
+                    </div>
+                </div>
+                {% set email_settings = admin.extension_config_get({ "ext": "mod_email" }) %}
+                {% set default_from_email = email_settings.from_email|default(guest.system_company.email) %}
+                {% set default_from_name = email_settings.from_name|default(guest.system_company.name) %}
+                <div class="row mb-3">
+                    <label class="col-md-3 col-form-label" for="loginverify_from_email">{{ 'Send codes from'|trans }}</label>
+                    <div class="col-md-3">
+                        <input class="form-control" type="email" id="loginverify_from_email" name="from_email" value="{{ params.from_email }}" placeholder="{{ default_from_email }}">
+                    </div>
+                    <div class="col-md-3">
+                        <input class="form-control" type="text" name="from_name" value="{{ params.from_name }}" placeholder="{{ default_from_name }}" aria-label="{{ 'Sender name'|trans }}">
+                    </div>
+                    <div class="col-md-3">
+                        <small class="form-hint">{{ 'Sender address and name of the sign-in codes and the other login verification emails. Leave empty to use the sender from the email settings. The mail server must be allowed to send for this address (SPF, DKIM), or the codes may land in spam.'|trans }}</small>
                     </div>
                 </div>
             </div>
@@ -139,7 +219,7 @@
 
     <div class="card mb-3">
         <div class="card-header">
-            <h3 class="card-title">{{ 'Client tools'|trans }}</h3>
+            <h3 class="card-title">{{ 'Remembered browsers and backup email'|trans }}</h3>
         </div>
         <div class="card-body">
             <form method="get" action="{{ 'extension/settings/loginverify'|url(area: 'admin') }}" class="row g-2 mb-3">
@@ -153,17 +233,12 @@
 
             {% if request.client_id %}
                 <div class="d-flex gap-2 mb-3">
-                    <form action="{{ 'loginverify/bypass'|api_url(role: 'admin') }}" {{ fb_api_form({message: 'The client\'s next sign-in in the next 24 hours will not need a code.'|trans}) }}>
-                        <input type="hidden" name="client_id" value="{{ request.client_id }}"/>
-                        <input type="hidden" name="hours" value="24"/>
-                        <button class="btn btn-warning" type="submit">{{ 'Allow next sign-in without code (24 h)'|trans }}</button>
-                    </form>
                     <form action="{{ 'loginverify/devices_revoke_all'|api_url(role: 'admin') }}" {{ fb_api_form({reload: true}) }}>
                         <input type="hidden" name="client_id" value="{{ request.client_id }}"/>
                         <button class="btn btn-danger" type="submit">{{ 'Forget all remembered browsers'|trans }}</button>
                     </form>
+                    <a class="btn btn-secondary" href="#bypass">{{ 'Allow next sign-in without code'|trans }}</a>
                 </div>
-                <p class="text-muted">{{ 'Only allow a sign-in without code after checking the client\'s identity, for example a recent payment reference or the hosting username.'|trans }}</p>
 
                 {% set backup = admin.loginverify_backup_email({ 'client_id': request.client_id }) %}
                 <div class="mb-3">

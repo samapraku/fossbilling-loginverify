@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.1.0 - 2026-12-04
+
+- The module's emails can go out from their own sender address and name, set
+  on the settings page (for example a noreply address). Left empty, they use
+  the sender from the email settings.
+- The sign-in-without-code bypass has its own form at the top of the settings
+  page: the client by ID or email address, valid for 1 hour to 7 days.
+- The bypasses of the last 30 days are listed with who granted them and whether
+  each is waiting, used or ended. A waiting bypass can be cancelled.
+
 ## 1.0.0 - 2026-11-26
 
 First public release, ported to FOSSBilling's typed events, widget slots and

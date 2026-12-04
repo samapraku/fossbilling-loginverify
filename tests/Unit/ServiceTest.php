@@ -109,7 +109,36 @@ test('config falls back to safe defaults', function (): void {
         'mode' => Service::MODE_OFF,
         'trust_days' => 365,
         'known_before' => '2024-01-01',
+        'from_email' => '',
+        'from_name' => '',
     ]);
+});
+
+test('an invalid sender address is ignored', function (): void {
+    [$service] = loginverify_service(['from_email' => 'not an address', 'from_name' => ' Security ']);
+
+    expect($service->getConfig())
+        ->from_email->toBe('')
+        ->from_name->toBe('Security');
+});
+
+test('code emails go out from the sender set in the settings', function (): void {
+    $sent = [];
+    [$service] = loginverify_service(['mode' => 'enforce', 'from_email' => 'noreply@example.com', 'from_name' => 'Security'], loginverify_mailer($sent));
+
+    expect(fn () => $service->checkLogin(7, '203.0.113.5'))->toThrow(InformationException::class);
+    expect($sent[0][1])->toBe('noreply@example.com')
+        ->and($sent[0][5])->toBe('Security');
+});
+
+test('the backup address notice goes out from the sender set in the settings', function (): void {
+    $email = Mockery::mock();
+    $email->shouldReceive('sendTemplate')->once()->withArgs(fn (array $data): bool => $data['code'] === 'mod_loginverify_backup_email_changed'
+        && $data['from'] === 'noreply@example.com'
+        && $data['from_name'] === 'Security');
+    [$service] = loginverify_service(['from_email' => 'noreply@example.com', 'from_name' => 'Security'], ['email' => $email]);
+
+    (new ReflectionMethod(Service::class, 'notifyBackupEmailChange'))->invoke($service, loginverify_client(), 'backup@example.org', true, '203.0.113.5');
 });
 
 test('the sign-in listener runs before other listeners of the login event', function (): void {
@@ -342,4 +371,53 @@ test('the login code step and dashboard card are registered as widgets', functio
 
     expect(array_column($service->getWidgets(), 'slot'))
         ->toBe(['client.page.login.form.after', 'client.index.dashboard.client.after']);
+});
+
+test('staff can name the client for a bypass by email address', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $dbal->shouldReceive('fetchOne')->once()
+        ->withArgs(fn (string $sql, array $params): bool => str_contains($sql, 'FROM client') && $params['e'] === 'someone@example.com')
+        ->andReturn('42');
+
+    expect($service->findClientId(' someone@example.com '))->toBe(42);
+});
+
+test('a bypass for an unknown email address is refused', function (): void {
+    [$service] = loginverify_service();
+
+    expect(fn () => $service->findClientId('nobody@example.com'))
+        ->toThrow(InformationException::class, 'No client has the email address nobody@example.com');
+});
+
+test('the bypass list shows whether each bypass is waiting, used or ended', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $later = date('Y-m-d H:i:s', time() + 3600);
+    $earlier = date('Y-m-d H:i:s', time() - 3600);
+    $dbal->shouldReceive('fetchAllAssociative')->andReturn([
+        ['id' => 3, 'expires_at' => $later, 'used_at' => null],
+        ['id' => 2, 'expires_at' => $later, 'used_at' => $earlier],
+        ['id' => 1, 'expires_at' => $earlier, 'used_at' => null],
+    ]);
+
+    expect(array_column($service->getBypasses(), 'status', 'id'))->toBe([3 => 'waiting', 2 => 'used', 1 => 'ended']);
+});
+
+test('cancelling a waiting bypass ends it and logs who it was for', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $dbal->shouldReceive('fetchOne')->andReturn('7');
+    $dbal->shouldReceive('executeStatement')->once()
+        ->withArgs(fn (string $sql, array $params): bool => str_starts_with($sql, 'UPDATE loginverify_bypass SET expires_at') && $params['id'] === 5)
+        ->andReturn(1);
+    $dbal->shouldReceive('executeStatement')->once()
+        ->withArgs(fn (string $sql, array $params): bool => str_contains($sql, 'INSERT INTO loginverify_event') && $params['c'] === 7 && $params['e'] === 'bypass_cancelled')
+        ->andReturn(1);
+
+    expect($service->cancelBypass(5))->toBeTrue();
+});
+
+test('a bypass that was used or has ended cannot be cancelled', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $dbal->shouldNotReceive('executeStatement');
+
+    expect(fn () => $service->cancelBypass(5))->toThrow(InformationException::class, 'already used or has ended');
 });

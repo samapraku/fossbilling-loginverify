@@ -46,6 +46,7 @@ Open **Settings → Login verification**.
 | Mode | **Off**: sign-in works with the password alone. **Monitor**: nobody is asked for a code. Browsers signing in from a country the client used before the cutoff date are remembered, and the other sign-ins are counted as "would challenge". **Enforce**: sign-ins from a browser that is not remembered need the emailed code. |
 | Remember browsers for | Days a remembered browser stays trusted (1–365). Each sign-in renews it, so only a browser left unused expires. |
 | Known-country cutoff | In Monitor mode, only countries seen in a client's sign-ins before this date (or at signup) count as known. Set it to a date before the first suspicious sign-ins. |
+| Send codes from | Sender address and name of all the module's emails, for example a noreply address. Left empty, the sender from the email settings is used. The mail server must be allowed to send for the address (SPF, DKIM), or the codes may land in spam. |
 
 The email change and backup address rules apply in Monitor and Enforce modes.
 
@@ -65,9 +66,13 @@ The settings page also shows:
 - sign-in activity for the last 24 hours and 7 days;
 - codes that were sent but never entered. Whoever asked for those had the right
   password, so unless the client explains it, treat the password as stolen;
-- per client: remembered browsers (with a button to forget them), the backup
-  address, and a button that lets the client's next sign-in through without a
-  code for 24 hours, for clients who have lost access to their inbox.
+- a form that lets a client's next sign-in through without a code, for clients
+  who have lost access to their inbox. Staff give the client's ID or email
+  address and how long it stays usable (1 hour to 7 days). The bypasses of the
+  last 30 days are listed with who granted them and whether each is waiting,
+  used or ended, and a waiting one can be cancelled;
+- per client: remembered browsers (with a button to forget them) and the backup
+  address.
 
 Two staff permissions control this: **View login verification** and **Manage
 login verification**.
