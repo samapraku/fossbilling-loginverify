@@ -3,7 +3,7 @@
   "type": "module",
   "id": "loginverify",
   "name": "Login verification",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Emails a one-time code when a client signs in from a new browser, and confirms email address changes with a code sent to the new address.",
   "author": {
     "name": "Samuel Apraku",

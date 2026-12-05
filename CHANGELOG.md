@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.2.2 - 2026-12-06
+
+- "Codes sent but never entered" shows 20 clients a page with Previous and
+  Next, and has a search box that finds a client by ID, email address or
+  name. It used to list every client at once.
+- New admin API call `loginverify/unverified_list` returns one page with its
+  total and page count. `unverified` and `unverified_total` take optional
+  `page` and `search` parameters.
+
 ## 1.2.1 - 2026-12-06
 
 - "Codes sent but never entered" leaves out a code the client followed with a

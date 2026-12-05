@@ -40,19 +40,36 @@ class Admin extends \FOSSBilling\Core\Api\AbstractApi
     {
         $this->checkPermissions('loginverify', 'view');
 
-        return $this->getService()->getUnverifiedChallenges();
+        return $this->getService()->getUnverifiedChallenges((int) ($data['page'] ?? 1), (string) ($data['search'] ?? ''));
     }
 
     /**
-     * How many clients the unverified list would show without its limit.
+     * How many clients the unverified list has in all.
      *
      * @param array<string, mixed> $data
+     *                                   - string $search - optional; a client ID, or part of an email address or name
      */
     public function unverified_total(array $data): int
     {
         $this->checkPermissions('loginverify', 'view');
 
-        return $this->getService()->countUnverifiedClients();
+        return $this->getService()->countUnverifiedClients((string) ($data['search'] ?? ''));
+    }
+
+    /**
+     * One page of the unverified list, with its total and page count.
+     *
+     * @param array<string, mixed> $data
+     *                                   - int    $page   - optional; default 1
+     *                                   - string $search - optional; a client ID, or part of an email address or name
+     *
+     * @return array{list: list<array<string, mixed>>, total: int, page: int, pages: int, per_page: int, search: string}
+     */
+    public function unverified_list(array $data): array
+    {
+        $this->checkPermissions('loginverify', 'view');
+
+        return $this->getService()->getUnverifiedPage((int) ($data['page'] ?? 1), (string) ($data['search'] ?? ''));
     }
 
     /**

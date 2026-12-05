@@ -195,20 +195,27 @@
         </div>
     </div>
 
-    {% set unverified = admin.loginverify_unverified %}
-    {% set unverified_total = admin.loginverify_unverified_total %}
+    {% set uv = admin.loginverify_unverified_list({ 'page': request.uv_page|default(1), 'search': request.uv_q|default('') }) %}
     <div class="card mb-3" id="unverified">
         <div class="card-header">
             <h3 class="card-title">{{ 'Codes sent but never entered (7 days)'|trans }}</h3>
             <div class="card-actions">
-                <span class="badge text-bg-secondary">{{ unverified_total }}</span>
+                <span class="badge text-bg-secondary">{{ uv.total }}</span>
             </div>
         </div>
         <div class="card-body">
-            <p class="text-muted mb-0">{{ 'Sign-in codes that expired or were guessed wrong five times. Whoever asked for them had the right password. Codes followed by a successful sign-in from the same IP address are left out: that was the client trying again. Unless the client explains the rest, treat the password as stolen and reset it, starting with codes requested from another country.'|trans }}</p>
-            {% if unverified_total > unverified|length %}
-                <p class="text-muted mb-0 mt-2">{{ 'Showing the newest %shown% of %total% clients.'|trans({ '%shown%': unverified|length, '%total%': unverified_total }) }}</p>
-            {% endif %}
+            <p class="text-muted">{{ 'Sign-in codes that expired or were guessed wrong five times. Whoever asked for them had the right password. Codes followed by a successful sign-in from the same IP address are left out: that was the client trying again. Unless the client explains the rest, treat the password as stolen and reset it, starting with codes requested from another country.'|trans }}</p>
+            <form method="get" action="{{ 'extension/settings/loginverify'|url(area: 'admin') }}#unverified" class="row g-2">
+                <div class="col-md-4">
+                    <input class="form-control" type="search" name="uv_q" value="{{ uv.search }}" placeholder="{{ 'Client ID, email address or name'|trans }}" aria-label="{{ 'Search the list'|trans }}">
+                </div>
+                <div class="col-auto">
+                    <button class="btn btn-secondary" type="submit">{{ 'Search'|trans }}</button>
+                    {% if uv.search %}
+                        <a class="btn btn-link" href="{{ 'extension/settings/loginverify'|url(area: 'admin') }}#unverified">{{ 'Show all'|trans }}</a>
+                    {% endif %}
+                </div>
+            </form>
         </div>
         <div class="table-responsive">
             <table class="table card-table table-vcenter table-striped">
@@ -222,7 +229,7 @@
                 </tr>
                 </thead>
                 <tbody>
-                {% for row in unverified %}
+                {% for row in uv.list %}
                     <tr>
                         <td><a href="{{ 'client/manage'|url(area: 'admin') }}/{{ row.client_id }}">#{{ row.client_id }} {{ row.email }}</a></td>
                         <td>
@@ -240,11 +247,27 @@
                         </td>
                     </tr>
                 {% else %}
-                    <tr><td colspan="5" class="text-muted">{{ 'None.'|trans }}</td></tr>
+                    <tr><td colspan="5" class="text-muted">{{ uv.search ? 'No client in the list matches "%search%".'|trans({ '%search%': uv.search }) : 'None.'|trans }}</td></tr>
                 {% endfor %}
                 </tbody>
             </table>
         </div>
+        {% if uv.total > 0 %}
+            <div class="card-footer d-flex align-items-center">
+                <p class="m-0 text-secondary">{{ 'Clients %from% to %to% of %total%'|trans({ '%from%': (uv.page - 1) * uv.per_page + 1, '%to%': (uv.page - 1) * uv.per_page + uv.list|length, '%total%': uv.total }) }}</p>
+                {% if uv.pages > 1 %}
+                    <ul class="pagination m-0 ms-auto">
+                        <li class="page-item{{ uv.page <= 1 ? ' disabled' }}">
+                            <a class="page-link" href="{{ 'extension/settings/loginverify'|url(area: 'admin') }}?uv_page={{ uv.page - 1 }}&uv_q={{ uv.search|url_encode }}#unverified">{{ 'Previous'|trans }}</a>
+                        </li>
+                        <li class="page-item active"><span class="page-link">{{ 'Page %page% of %pages%'|trans({ '%page%': uv.page, '%pages%': uv.pages }) }}</span></li>
+                        <li class="page-item{{ uv.page >= uv.pages ? ' disabled' }}">
+                            <a class="page-link" href="{{ 'extension/settings/loginverify'|url(area: 'admin') }}?uv_page={{ uv.page + 1 }}&uv_q={{ uv.search|url_encode }}#unverified">{{ 'Next'|trans }}</a>
+                        </li>
+                    </ul>
+                {% endif %}
+            </div>
+        {% endif %}
     </div>
 
     <div class="card mb-3" id="client-tools">

@@ -16,6 +16,7 @@ use Box\Mod\Client\Event\AfterClientPasswordResetEvent;
 use Box\Mod\Profile\Event\AfterClientProfilePasswordChangeEvent;
 use Box\Mod\Profile\Event\BeforeClientProfileUpdateEvent;
 use Box\Mod\Widgets\ProviderInterface;
+use Doctrine\DBAL\ArrayParameterType;
 use Doctrine\DBAL\Connection;
 use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
 use Doctrine\DBAL\Schema\Column;
@@ -1005,9 +1006,34 @@ class Service implements InjectionAwareInterface, ProviderInterface
     }
 
     /**
-     * The most clients the "codes sent but never entered" list shows.
+     * How many clients one page of the "codes sent but never entered" list shows.
      */
-    public const UNVERIFIED_LIMIT = 200;
+    public const UNVERIFIED_PER_PAGE = 20;
+
+    /**
+     * One page of the "codes sent but never entered" list, newest first, with
+     * the paging details the settings page needs. $search narrows it to
+     * clients whose ID, email address or name matches.
+     *
+     * @return array{list: list<array<string, mixed>>, total: int, page: int, pages: int, per_page: int, search: string}
+     */
+    public function getUnverifiedPage(int $page = 1, string $search = '', int $perPage = self::UNVERIFIED_PER_PAGE): array
+    {
+        $search = trim($search);
+        $perPage = max(1, min(100, $perPage));
+        $total = $this->countUnverifiedClients($search);
+        $pages = max(1, (int) ceil($total / $perPage));
+        $page = max(1, min($page, $pages));
+
+        return [
+            'list' => $this->getUnverifiedChallenges($page, $search, $perPage),
+            'total' => $total,
+            'page' => $page,
+            'pages' => $pages,
+            'per_page' => $perPage,
+            'search' => $search,
+        ];
+    }
 
     /**
      * Sign-in codes from the last week that were never entered: they expired
@@ -1021,10 +1047,12 @@ class Service implements InjectionAwareInterface, ProviderInterface
      *
      * @return list<array<string, mixed>>
      */
-    public function getUnverifiedChallenges(): array
+    public function getUnverifiedChallenges(int $page = 1, string $search = '', int $perPage = self::UNVERIFIED_PER_PAGE): array
     {
         $this->ensureSchema();
-        [$where, $params] = $this->unverifiedFilter();
+        [$where, $params] = $this->unverifiedFilter($search);
+        $perPage = max(1, min(100, $perPage));
+        $offset = (max(1, $page) - 1) * $perPage;
 
         $rows = $this->db()->fetchAllAssociative(
             "SELECT ch.client_id, c.email, c.country AS client_country, COUNT(*) AS codes_sent, MAX(ch.created_at) AS last_sent
@@ -1032,15 +1060,21 @@ class Service implements InjectionAwareInterface, ProviderInterface
                JOIN client c ON c.id = ch.client_id
               WHERE {$where}
               GROUP BY ch.client_id, c.email, c.country
-              ORDER BY last_sent DESC LIMIT " . self::UNVERIFIED_LIMIT,
+              ORDER BY last_sent DESC, ch.client_id DESC
+              LIMIT {$perPage} OFFSET {$offset}",
             $params
         );
+        if ($rows === []) {
+            return [];
+        }
 
         // Gathered here rather than with GROUP_CONCAT, which PostgreSQL lacks.
         $countries = [];
         foreach ($this->db()->fetchAllAssociative(
-            "SELECT DISTINCT ch.client_id, ch.country FROM loginverify_challenge ch JOIN client c ON c.id = ch.client_id WHERE {$where} AND ch.country IS NOT NULL",
-            $params
+            "SELECT DISTINCT ch.client_id, ch.country FROM loginverify_challenge ch JOIN client c ON c.id = ch.client_id
+              WHERE {$where} AND ch.country IS NOT NULL AND ch.client_id IN (:page_clients)",
+            $params + ['page_clients' => array_map(static fn (array $row): int => (int) $row['client_id'], $rows)],
+            ['page_clients' => ArrayParameterType::INTEGER]
         ) as $row) {
             $countries[(int) $row['client_id']][] = strtoupper((string) $row['country']);
         }
@@ -1059,13 +1093,12 @@ class Service implements InjectionAwareInterface, ProviderInterface
     }
 
     /**
-     * How many clients the "codes sent but never entered" list would show
-     * without its limit.
+     * How many clients the "codes sent but never entered" list has in all.
      */
-    public function countUnverifiedClients(): int
+    public function countUnverifiedClients(string $search = ''): int
     {
         $this->ensureSchema();
-        [$where, $params] = $this->unverifiedFilter();
+        [$where, $params] = $this->unverifiedFilter($search);
 
         return (int) $this->db()->fetchOne(
             "SELECT COUNT(DISTINCT ch.client_id) FROM loginverify_challenge ch JOIN client c ON c.id = ch.client_id WHERE {$where}",
@@ -1076,10 +1109,9 @@ class Service implements InjectionAwareInterface, ProviderInterface
     /**
      * @return array{string, array<string, int|string>}
      */
-    private function unverifiedFilter(): array
+    private function unverifiedFilter(string $search = ''): array
     {
-        return [
-            "ch.purpose = :p AND ch.created_at > :week
+        $where = "ch.purpose = :p AND ch.created_at > :week
                 AND (
                     (ch.consumed_at IS NULL AND ch.expires_at <= :now)
                     OR ch.attempts >= :max
@@ -1088,9 +1120,22 @@ class Service implements InjectionAwareInterface, ProviderInterface
                     SELECT 1 FROM loginverify_event e
                      WHERE e.client_id = ch.client_id AND e.ip = ch.ip AND e.created_at > ch.created_at
                        AND e.event IN ('code_verified', 'bypass_used', 'trusted_device')
-                )",
-            ['p' => self::PURPOSE_LOGIN, 'week' => $this->now(-7 * 86400), 'now' => $this->now(), 'max' => self::MAX_ATTEMPTS],
-        ];
+                )";
+        $params = ['p' => self::PURPOSE_LOGIN, 'week' => $this->now(-7 * 86400), 'now' => $this->now(), 'max' => self::MAX_ATTEMPTS];
+
+        $search = trim($search);
+        if ($search !== '') {
+            // "!" escapes LIKE's wildcards the same way on every database.
+            $params['q'] = '%' . strtr(mb_strtolower($search), ['!' => '!!', '%' => '!%', '_' => '!_']) . '%';
+            $match = "LOWER(c.email) LIKE :q ESCAPE '!' OR LOWER(c.first_name) LIKE :q ESCAPE '!' OR LOWER(c.last_name) LIKE :q ESCAPE '!'";
+            if (ctype_digit($search)) {
+                $params['client'] = (int) $search;
+                $match = "c.id = :client OR {$match}";
+            }
+            $where .= " AND ({$match})";
+        }
+
+        return [$where, $params];
     }
 
     /**

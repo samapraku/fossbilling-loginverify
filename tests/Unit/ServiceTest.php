@@ -545,15 +545,15 @@ test('codes followed by a sign-in from the same IP address are left out of the l
     $service->getUnverifiedChallenges();
     $service->countUnverifiedClients();
 
-    expect($queries)->toHaveCount(3)->each->toContain('e.ip = ch.ip AND e.created_at > ch.created_at');
+    // An empty page skips the country lookup.
+    expect($queries)->toHaveCount(2)->each->toContain('e.ip = ch.ip AND e.created_at > ch.created_at');
 });
 
 test('the list total counts every client, not only those shown', function (): void {
     [$service, , $dbal] = loginverify_service();
     $dbal->shouldReceive('fetchOne')->withArgs(fn (string $sql): bool => str_contains($sql, 'COUNT(DISTINCT ch.client_id)'))->andReturn('250');
 
-    expect($service->countUnverifiedClients())->toBe(250)
-        ->and(Service::UNVERIFIED_LIMIT)->toBe(200);
+    expect($service->countUnverifiedClients())->toBe(250);
 });
 
 test('the bypass list joins the client name from its parts', function (): void {
@@ -566,4 +566,47 @@ test('the bypass list joins the client name from its parts', function (): void {
 
     expect($row['client_name'])->toBe('Ama')
         ->and($row)->not->toHaveKey('first_name');
+});
+
+test('the never-entered list can be searched by client ID, email address or name', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $calls = [];
+    $dbal->shouldReceive('fetchOne')->andReturnUsing(function (string $sql, array $params) use (&$calls): int {
+        $calls[] = [$sql, $params];
+
+        return 0;
+    });
+
+    $service->countUnverifiedClients(' 50%_off! ');
+    $service->countUnverifiedClients('1470');
+
+    [$sql, $params] = $calls[0];
+    expect($sql)->toContain("LOWER(c.email) LIKE :q ESCAPE '!'")->toContain('LOWER(c.first_name) LIKE :q')->not->toContain('c.id = :client')
+        // The wildcards someone types are searched for literally.
+        ->and($params['q'])->toBe('%50!%!_off!!%');
+    [$sql, $params] = $calls[1];
+    expect($sql)->toContain('c.id = :client OR')
+        ->and($params['client'])->toBe(1470);
+});
+
+test('the never-entered list comes a page at a time', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $pages = [];
+    $dbal->shouldReceive('fetchOne')->andReturn('45');
+    $dbal->shouldReceive('fetchAllAssociative')->andReturnUsing(function (string $sql) use (&$pages): array {
+        preg_match('/LIMIT (\d+) OFFSET (\d+)/', $sql, $m);
+        $pages[] = [(int) $m[1], (int) $m[2]];
+
+        return [];
+    });
+
+    $second = $service->getUnverifiedPage(2);
+    // Past the end, or nonsense, lands on the last or first page.
+    $last = $service->getUnverifiedPage(99);
+    $first = $service->getUnverifiedPage(-3, ' ');
+
+    expect($second)->toMatchArray(['total' => 45, 'page' => 2, 'pages' => 3, 'per_page' => Service::UNVERIFIED_PER_PAGE, 'search' => ''])
+        ->and($last['page'])->toBe(3)
+        ->and($first['page'])->toBe(1)
+        ->and($pages)->toBe([[20, 20], [20, 40], [20, 0]]);
 });
