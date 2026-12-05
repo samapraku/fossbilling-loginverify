@@ -44,6 +44,18 @@ class Admin extends \FOSSBilling\Core\Api\AbstractApi
     }
 
     /**
+     * How many clients the unverified list would show without its limit.
+     *
+     * @param array<string, mixed> $data
+     */
+    public function unverified_total(array $data): int
+    {
+        $this->checkPermissions('loginverify', 'view');
+
+        return $this->getService()->countUnverifiedClients();
+    }
+
+    /**
      * Let a client's next sign-in through without a code.
      *
      * @param array<string, mixed> $data

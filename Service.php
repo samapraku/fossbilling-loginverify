@@ -1005,51 +1005,92 @@ class Service implements InjectionAwareInterface, ProviderInterface
     }
 
     /**
+     * The most clients the "codes sent but never entered" list shows.
+     */
+    public const UNVERIFIED_LIMIT = 200;
+
+    /**
      * Sign-in codes from the last week that were never entered: they expired
      * or were guessed wrong five times. Whoever triggered them had the right
-     * password, so unless the client explains them (look at the countries),
-     * the password is stolen and should be reset.
+     * password, so unless the client explains them, the password is stolen
+     * and should be reset.
+     *
+     * A code followed by a successful sign-in from the same IP address is
+     * left out: that was the client trying again. Each client's row says
+     * whether any code came from outside the client's own country.
      *
      * @return list<array<string, mixed>>
      */
     public function getUnverifiedChallenges(): array
     {
         $this->ensureSchema();
-
-        $where = 'ch.purpose = :p AND ch.created_at > :week
-                AND (
-                    (ch.consumed_at IS NULL AND ch.expires_at <= :now)
-                    OR ch.attempts >= :max
-                )';
-        $params = ['p' => self::PURPOSE_LOGIN, 'week' => $this->now(-7 * 86400), 'now' => $this->now(), 'max' => self::MAX_ATTEMPTS];
+        [$where, $params] = $this->unverifiedFilter();
 
         $rows = $this->db()->fetchAllAssociative(
-            "SELECT ch.client_id, c.email, COUNT(*) AS codes_sent, MAX(ch.created_at) AS last_sent
+            "SELECT ch.client_id, c.email, c.country AS client_country, COUNT(*) AS codes_sent, MAX(ch.created_at) AS last_sent
                FROM loginverify_challenge ch
                JOIN client c ON c.id = ch.client_id
               WHERE {$where}
-              GROUP BY ch.client_id, c.email
-              ORDER BY last_sent DESC LIMIT 200",
+              GROUP BY ch.client_id, c.email, c.country
+              ORDER BY last_sent DESC LIMIT " . self::UNVERIFIED_LIMIT,
             $params
         );
 
         // Gathered here rather than with GROUP_CONCAT, which PostgreSQL lacks.
         $countries = [];
         foreach ($this->db()->fetchAllAssociative(
-            "SELECT DISTINCT ch.client_id, ch.country FROM loginverify_challenge ch WHERE {$where} AND ch.country IS NOT NULL",
+            "SELECT DISTINCT ch.client_id, ch.country FROM loginverify_challenge ch JOIN client c ON c.id = ch.client_id WHERE {$where} AND ch.country IS NOT NULL",
             $params
         ) as $row) {
-            $countries[(int) $row['client_id']][] = (string) $row['country'];
+            $countries[(int) $row['client_id']][] = strtoupper((string) $row['country']);
         }
 
         foreach ($rows as &$row) {
             $list = $countries[(int) $row['client_id']] ?? [];
             sort($list);
+            $home = strtoupper(trim((string) $row['client_country']));
+            $row['client_country'] = $home === '' ? null : $home;
             $row['countries'] = $list === [] ? null : implode(',', $list);
+            $row['other_country'] = $home !== '' && array_diff($list, [$home]) !== [];
         }
         unset($row);
 
         return $rows;
+    }
+
+    /**
+     * How many clients the "codes sent but never entered" list would show
+     * without its limit.
+     */
+    public function countUnverifiedClients(): int
+    {
+        $this->ensureSchema();
+        [$where, $params] = $this->unverifiedFilter();
+
+        return (int) $this->db()->fetchOne(
+            "SELECT COUNT(DISTINCT ch.client_id) FROM loginverify_challenge ch JOIN client c ON c.id = ch.client_id WHERE {$where}",
+            $params
+        );
+    }
+
+    /**
+     * @return array{string, array<string, int|string>}
+     */
+    private function unverifiedFilter(): array
+    {
+        return [
+            "ch.purpose = :p AND ch.created_at > :week
+                AND (
+                    (ch.consumed_at IS NULL AND ch.expires_at <= :now)
+                    OR ch.attempts >= :max
+                )
+                AND NOT EXISTS (
+                    SELECT 1 FROM loginverify_event e
+                     WHERE e.client_id = ch.client_id AND e.ip = ch.ip AND e.created_at > ch.created_at
+                       AND e.event IN ('code_verified', 'bypass_used', 'trusted_device')
+                )",
+            ['p' => self::PURPOSE_LOGIN, 'week' => $this->now(-7 * 86400), 'now' => $this->now(), 'max' => self::MAX_ATTEMPTS],
+        ];
     }
 
     /**

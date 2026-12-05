@@ -81,9 +81,9 @@
                             {% if bypass.status == 'waiting' %}
                                 <span class="badge bg-warning text-dark">{{ 'Waiting'|trans }}</span> <small class="text-muted">{{ 'until'|trans }} {{ bypass.expires_at|format_datetime }}</small>
                             {% elseif bypass.status == 'used' %}
-                                <span class="badge bg-success">{{ 'Used'|trans }}</span> <small class="text-muted">{{ bypass.used_at|format_datetime }}</small>
+                                <span class="badge text-bg-success">{{ 'Used'|trans }}</span> <small class="text-muted">{{ bypass.used_at|format_datetime }}</small>
                             {% else %}
-                                <span class="badge bg-secondary">{{ 'Ended unused'|trans }}</span> <small class="text-muted">{{ bypass.expires_at|format_datetime }}</small>
+                                <span class="badge text-bg-secondary">{{ 'Ended unused'|trans }}</span> <small class="text-muted">{{ bypass.expires_at|format_datetime }}</small>
                             {% endif %}
                         </td>
                         <td class="text-end">
@@ -195,12 +195,20 @@
         </div>
     </div>
 
-    <div class="card mb-3">
+    {% set unverified = admin.loginverify_unverified %}
+    {% set unverified_total = admin.loginverify_unverified_total %}
+    <div class="card mb-3" id="unverified">
         <div class="card-header">
             <h3 class="card-title">{{ 'Codes sent but never entered (7 days)'|trans }}</h3>
+            <div class="card-actions">
+                <span class="badge text-bg-secondary">{{ unverified_total }}</span>
+            </div>
         </div>
         <div class="card-body">
-            <p class="text-muted mb-0">{{ 'Sign-in codes that expired or were guessed wrong five times. Whoever asked for them had the right password: unless the client explains it (check the countries), treat the password as stolen and reset it.'|trans }}</p>
+            <p class="text-muted mb-0">{{ 'Sign-in codes that expired or were guessed wrong five times. Whoever asked for them had the right password. Codes followed by a successful sign-in from the same IP address are left out: that was the client trying again. Unless the client explains the rest, treat the password as stolen and reset it, starting with codes requested from another country.'|trans }}</p>
+            {% if unverified_total > unverified|length %}
+                <p class="text-muted mb-0 mt-2">{{ 'Showing the newest %shown% of %total% clients.'|trans({ '%shown%': unverified|length, '%total%': unverified_total }) }}</p>
+            {% endif %}
         </div>
         <div class="table-responsive">
             <table class="table card-table table-vcenter table-striped">
@@ -210,25 +218,36 @@
                     <th>{{ 'Countries'|trans }}</th>
                     <th class="text-end">{{ 'Codes sent'|trans }}</th>
                     <th>{{ 'Last sent'|trans }}</th>
+                    <th></th>
                 </tr>
                 </thead>
                 <tbody>
-                {% for row in admin.loginverify_unverified %}
+                {% for row in unverified %}
                     <tr>
-                        <td><a href="{{ ('client/manage/' ~ row.client_id)|url(area: 'admin') }}">#{{ row.client_id }} {{ row.email }}</a></td>
-                        <td>{{ row.countries }}</td>
+                        <td><a href="{{ 'client/manage'|url(area: 'admin') }}/{{ row.client_id }}">#{{ row.client_id }} {{ row.email }}</a></td>
+                        <td>
+                            {{ row.countries|default('-') }}
+                            {% if row.other_country %}
+                                <span class="badge text-bg-danger ms-1">{{ 'Other country'|trans }}</span>
+                                <small class="text-muted">{{ 'client in %country%'|trans({ '%country%': row.client_country }) }}</small>
+                            {% endif %}
+                        </td>
                         <td class="text-end">{{ row.codes_sent }}</td>
                         <td>{{ row.last_sent|format_datetime }}</td>
+                        <td class="text-end text-nowrap">
+                            <a class="btn btn-sm" href="{{ 'extension/settings/loginverify'|url(area: 'admin') }}?client_id={{ row.client_id }}#client-tools">{{ 'Remembered browsers'|trans }}</a>
+                            <a class="btn btn-sm" href="{{ 'extension/settings/loginverify'|url(area: 'admin') }}?client_id={{ row.client_id }}#bypass">{{ 'Allow sign-in'|trans }}</a>
+                        </td>
                     </tr>
                 {% else %}
-                    <tr><td colspan="4" class="text-muted">{{ 'None.'|trans }}</td></tr>
+                    <tr><td colspan="5" class="text-muted">{{ 'None.'|trans }}</td></tr>
                 {% endfor %}
                 </tbody>
             </table>
         </div>
     </div>
 
-    <div class="card mb-3">
+    <div class="card mb-3" id="client-tools">
         <div class="card-header">
             <h3 class="card-title">{{ 'Remembered browsers and backup email'|trans }}</h3>
         </div>

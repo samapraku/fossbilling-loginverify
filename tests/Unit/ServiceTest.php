@@ -508,17 +508,52 @@ test('codes never entered list each client once with all their countries', funct
     $dbal->shouldReceive('fetchAllAssociative')
         ->withArgs(fn (string $sql): bool => str_contains($sql, 'COUNT(*) AS codes_sent'))
         ->andReturn([
-            ['client_id' => 7, 'email' => 'a@example.com', 'codes_sent' => 3, 'last_sent' => '2026-12-05 10:00:00'],
-            ['client_id' => 8, 'email' => 'b@example.com', 'codes_sent' => 1, 'last_sent' => '2026-12-04 10:00:00'],
+            ['client_id' => 7, 'email' => 'a@example.com', 'client_country' => 'gh', 'codes_sent' => 3, 'last_sent' => '2026-12-05 10:00:00'],
+            ['client_id' => 8, 'email' => 'b@example.com', 'client_country' => 'GH', 'codes_sent' => 1, 'last_sent' => '2026-12-04 10:00:00'],
+            ['client_id' => 9, 'email' => 'c@example.com', 'client_country' => '', 'codes_sent' => 1, 'last_sent' => '2026-12-03 10:00:00'],
         ]);
     $dbal->shouldReceive('fetchAllAssociative')
         ->withArgs(fn (string $sql): bool => str_contains($sql, 'SELECT DISTINCT ch.client_id, ch.country'))
-        ->andReturn([['client_id' => 7, 'country' => 'US'], ['client_id' => 7, 'country' => 'BR']]);
+        ->andReturn([
+            ['client_id' => 7, 'country' => 'GH'], ['client_id' => 7, 'country' => 'BR'],
+            ['client_id' => 8, 'country' => 'GH'],
+            ['client_id' => 9, 'country' => 'US'],
+        ]);
 
     $rows = $service->getUnverifiedChallenges();
 
-    expect($rows[0]['countries'])->toBe('BR,US')
-        ->and($rows[1]['countries'])->toBeNull();
+    expect($rows[0])->toMatchArray(['countries' => 'BR,GH', 'client_country' => 'GH', 'other_country' => true])
+        ->and($rows[1])->toMatchArray(['countries' => 'GH', 'other_country' => false])
+        // Without a country on file there is nothing to compare with.
+        ->and($rows[2])->toMatchArray(['countries' => 'US', 'client_country' => null, 'other_country' => false]);
+});
+
+test('codes followed by a sign-in from the same IP address are left out of the list', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $queries = [];
+    $dbal->shouldReceive('fetchAllAssociative')->andReturnUsing(function (string $sql) use (&$queries): array {
+        $queries[] = $sql;
+
+        return [];
+    });
+    $dbal->shouldReceive('fetchOne')->andReturnUsing(function (string $sql) use (&$queries): int {
+        $queries[] = $sql;
+
+        return 0;
+    });
+
+    $service->getUnverifiedChallenges();
+    $service->countUnverifiedClients();
+
+    expect($queries)->toHaveCount(3)->each->toContain('e.ip = ch.ip AND e.created_at > ch.created_at');
+});
+
+test('the list total counts every client, not only those shown', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $dbal->shouldReceive('fetchOne')->withArgs(fn (string $sql): bool => str_contains($sql, 'COUNT(DISTINCT ch.client_id)'))->andReturn('250');
+
+    expect($service->countUnverifiedClients())->toBe(250)
+        ->and(Service::UNVERIFIED_LIMIT)->toBe(200);
 });
 
 test('the bypass list joins the client name from its parts', function (): void {

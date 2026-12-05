@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.2.1 - 2026-12-06
+
+- "Codes sent but never entered" leaves out a code the client followed with a
+  sign-in from the same IP address, marks codes requested from outside the
+  client's own country, shows how many clients it has (and says when it is
+  cut off at 200), and links each row to the client's remembered browsers and
+  to the bypass form.
+- The bypass list's "Used" and "Ended unused" labels are readable: the grey
+  badge used to hide its own word.
+
 ## 1.2.0 - 2026-12-06
 
 - Works on every database FOSSBilling supports: PostgreSQL and SQLite as well
