@@ -23,6 +23,17 @@
 {% endblock %}
 
 {% block content %}
+{# FOSSBilling still serves this page while the module is switched off, when
+   every admin.loginverify_* call below would fail. #}
+{% if not guest.extension_is_on({ "module": "loginverify" }) %}
+    <div class="card">
+        <div class="card-body">
+            <h3>{{ 'Login verification is not active'|trans }}</h3>
+            <p class="text-secondary">{{ 'Activate the module on the Extensions page to change its settings, grant bypasses or see its activity.'|trans }}</p>
+            <a class="btn btn-primary" href="{{ 'extension'|url(area: 'admin') }}">{{ 'Open Extensions'|trans }}</a>
+        </div>
+    </div>
+{% else %}
     {% set params = admin.extension_config_get({ "ext": "mod_loginverify" }) %}
     {% set mode = params.mode|default('off') %}
 
@@ -311,4 +322,5 @@
                {{ fb_api_link({ modal: {type: 'confirm', title: 'Sign every client out now?'|trans}, message: 'All clients were signed out.'|trans }) }}>{{ 'Sign out all clients'|trans }}</a>
         </div>
     </div>
+{% endif %}
 {% endblock %}

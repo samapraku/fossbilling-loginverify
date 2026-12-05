@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.1 - 2026-12-06
+
+- The settings page says the module is not active, with a link to the
+  Extensions page, when it is opened while the module is switched off. It
+  used to fail with a server error.
+
 ## 1.1.0 - 2026-12-04
 
 - The module's emails can go out from their own sender address and name, set
