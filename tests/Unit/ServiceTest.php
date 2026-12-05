@@ -389,6 +389,17 @@ test('a bypass for an unknown email address is refused', function (): void {
         ->toThrow(InformationException::class, 'No client has the email address nobody@example.com');
 });
 
+test('the settings page can tell whether a client ID exists', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $dbal->shouldReceive('fetchOne')
+        ->withArgs(fn (string $sql, array $params): bool => str_contains($sql, 'FROM client') && $params['id'] === 42)
+        ->andReturn(1);
+
+    expect($service->clientExists(42))->toBeTrue()
+        ->and($service->clientExists(7))->toBeFalse()
+        ->and($service->clientExists(0))->toBeFalse();
+});
+
 test('the bypass list shows whether each bypass is waiting, used or ended', function (): void {
     [$service, , $dbal] = loginverify_service();
     $later = date('Y-m-d H:i:s', time() + 3600);

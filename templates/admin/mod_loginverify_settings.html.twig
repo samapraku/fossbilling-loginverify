@@ -149,10 +149,10 @@
                 <div class="row mb-3">
                     <label class="col-md-3 col-form-label" for="loginverify_from_email">{{ 'Send codes from'|trans }}</label>
                     <div class="col-md-3">
-                        <input class="form-control" type="email" id="loginverify_from_email" name="from_email" value="{{ params.from_email }}" placeholder="{{ default_from_email }}">
+                        <input class="form-control" type="email" id="loginverify_from_email" name="from_email" value="{{ params.from_email|default('') }}" placeholder="{{ default_from_email }}">
                     </div>
                     <div class="col-md-3">
-                        <input class="form-control" type="text" name="from_name" value="{{ params.from_name }}" placeholder="{{ default_from_name }}" aria-label="{{ 'Sender name'|trans }}">
+                        <input class="form-control" type="text" name="from_name" value="{{ params.from_name|default('') }}" placeholder="{{ default_from_name }}" aria-label="{{ 'Sender name'|trans }}">
                     </div>
                     <div class="col-md-3">
                         <small class="form-hint">{{ 'Sender address and name of the sign-in codes and the other login verification emails. Leave empty to use the sender from the email settings. The mail server must be allowed to send for this address (SPF, DKIM), or the codes may land in spam.'|trans }}</small>
@@ -242,7 +242,9 @@
                 </div>
             </form>
 
-            {% if request.client_id %}
+            {% if request.client_id and not admin.loginverify_client_exists({ 'client_id': request.client_id }) %}
+                <div class="alert alert-warning">{{ 'No client has the ID %id%.'|trans({ '%id%': request.client_id }) }}</div>
+            {% elseif request.client_id %}
                 <div class="d-flex gap-2 mb-3">
                     <form action="{{ 'loginverify/devices_revoke_all'|api_url(role: 'admin') }}" {{ fb_api_form({reload: true}) }}>
                         <input type="hidden" name="client_id" value="{{ request.client_id }}"/>

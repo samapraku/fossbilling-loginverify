@@ -131,6 +131,19 @@ class Admin extends \FOSSBilling\Core\Api\AbstractApi
     }
 
     /**
+     * Whether a client with this ID exists, so the settings page can say so
+     * instead of failing on a mistyped ID.
+     *
+     * @param array<string, mixed> $data
+     */
+    public function client_exists(array $data): bool
+    {
+        $this->checkPermissions('loginverify', 'view');
+
+        return $this->getService()->clientExists((int) ($data['client_id'] ?? 0));
+    }
+
+    /**
      * A client's backup address for sign-in codes.
      *
      * @param array<string, mixed> $data

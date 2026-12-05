@@ -825,6 +825,11 @@ class Service implements InjectionAwareInterface, ProviderInterface
         return true;
     }
 
+    public function clientExists(int $clientId): bool
+    {
+        return $clientId > 0 && (bool) $this->db()->fetchOne('SELECT 1 FROM client WHERE id = :id', ['id' => $clientId]);
+    }
+
     /**
      * The client ID for what staff typed: a client ID or the client's email.
      */

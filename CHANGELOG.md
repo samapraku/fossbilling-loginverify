@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.2 - 2026-12-06
+
+- The settings page opens on a fresh install, before the settings were first
+  saved. It used to fail with a server error.
+- Looking up a client ID that does not exist says so instead of failing with
+  a server error.
+
 ## 1.1.1 - 2026-12-06
 
 - The settings page says the module is not active, with a link to the
