@@ -17,6 +17,13 @@ use Box\Mod\Profile\Event\AfterClientProfilePasswordChangeEvent;
 use Box\Mod\Profile\Event\BeforeClientProfileUpdateEvent;
 use Box\Mod\Widgets\ProviderInterface;
 use Doctrine\DBAL\Connection;
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\DBAL\Schema\Column;
+use Doctrine\DBAL\Schema\Index;
+use Doctrine\DBAL\Schema\Index\IndexType;
+use Doctrine\DBAL\Schema\PrimaryKeyConstraint;
+use Doctrine\DBAL\Schema\Table;
+use Doctrine\DBAL\Types\Types;
 use FOSSBilling\Core\Container\InjectionAwareInterface;
 use FOSSBilling\Core\Exception\BaseException;
 use FOSSBilling\Core\Exception\InformationException;
@@ -715,12 +722,7 @@ class Service implements InjectionAwareInterface, ProviderInterface
         }
 
         $backupEmail = (string) $challenge['target_email'];
-        $this->db()->executeStatement(
-            'INSERT INTO loginverify_backup_email (client_id, email, verified_at, created_at, updated_at)
-             VALUES (:c, :email, :now, :now, :now)
-             ON DUPLICATE KEY UPDATE email = VALUES(email), verified_at = VALUES(verified_at), updated_at = VALUES(updated_at)',
-            ['c' => $client->getId(), 'email' => $backupEmail, 'now' => $this->now()]
-        );
+        $this->saveBackupEmail((int) $client->getId(), $backupEmail);
         $this->notifyBackupEmailChange($client, $backupEmail, true, $ip);
         $this->logEvent((int) $client->getId(), 'backup_email_set', $ip, $this->countryOf($ip));
         $this->di['logger']->info('Client #{client_id} set a backup email address for sign-in codes', ['client_id' => $client->getId()]);
@@ -788,6 +790,32 @@ class Service implements InjectionAwareInterface, ProviderInterface
     }
 
     /**
+     * Stores the client's verified backup address, replacing an earlier one.
+     */
+    private function saveBackupEmail(int $clientId, string $email): void
+    {
+        $params = ['c' => $clientId, 'email' => $email, 'now' => $this->now()];
+        $update = 'UPDATE loginverify_backup_email SET email = :email, verified_at = :now, updated_at = :now WHERE client_id = :c';
+
+        if ($this->db()->fetchOne('SELECT 1 FROM loginverify_backup_email WHERE client_id = :c', ['c' => $clientId])) {
+            $this->db()->executeStatement($update, $params);
+
+            return;
+        }
+
+        try {
+            $this->db()->executeStatement(
+                'INSERT INTO loginverify_backup_email (client_id, email, verified_at, created_at, updated_at)
+                 VALUES (:c, :email, :now, :now, :now)',
+                $params
+            );
+        } catch (UniqueConstraintViolationException) {
+            // Another request stored one in the meantime.
+            $this->db()->executeStatement($update, $params);
+        }
+    }
+
+    /**
      * Domains of the client's hosting accounts and of the domains the client
      * registered or transferred here, in any state.
      *
@@ -795,14 +823,17 @@ class Service implements InjectionAwareInterface, ProviderInterface
      */
     private function clientDomains(int $clientId): array
     {
-        $domains = $this->db()->fetchFirstColumn(
-            'SELECT LOWER(CONCAT(sld, tld)) FROM service_hosting WHERE client_id = :c AND sld IS NOT NULL
+        $rows = $this->db()->fetchAllAssociative(
+            'SELECT sld, tld FROM service_hosting WHERE client_id = :c AND sld IS NOT NULL AND tld IS NOT NULL
              UNION
-             SELECT LOWER(CONCAT(sld, tld)) FROM service_domain WHERE client_id = :c AND sld IS NOT NULL',
+             SELECT sld, tld FROM service_domain WHERE client_id = :c AND sld IS NOT NULL AND tld IS NOT NULL',
             ['c' => $clientId]
         );
 
-        return array_values(array_unique(array_map('strval', $domains)));
+        return array_values(array_unique(array_map(
+            static fn (array $row): string => strtolower($row['sld'] . $row['tld']),
+            $rows
+        )));
     }
 
     /*
@@ -862,7 +893,7 @@ class Service implements InjectionAwareInterface, ProviderInterface
         $this->ensureSchema();
 
         $rows = $this->db()->fetchAllAssociative(
-            'SELECT b.id, b.client_id, c.email, CONCAT_WS(\' \', c.first_name, c.last_name) AS client_name,
+            'SELECT b.id, b.client_id, c.email, c.first_name, c.last_name,
                     a.name AS admin_name, b.created_at, b.expires_at, b.used_at
                FROM loginverify_bypass b
                LEFT JOIN client c ON c.id = b.client_id
@@ -874,6 +905,8 @@ class Service implements InjectionAwareInterface, ProviderInterface
 
         $now = $this->now();
         foreach ($rows as &$row) {
+            $row['client_name'] = trim($row['first_name'] . ' ' . $row['last_name']);
+            unset($row['first_name'], $row['last_name']);
             $row['status'] = match (true) {
                 $row['used_at'] !== null => 'used',
                 (string) $row['expires_at'] > $now => 'waiting',
@@ -955,7 +988,7 @@ class Service implements InjectionAwareInterface, ProviderInterface
 
         $rows = $this->db()->fetchAllAssociative(
             'SELECT event,
-                    SUM(created_at > :day) AS last_24h,
+                    SUM(CASE WHEN created_at > :day THEN 1 ELSE 0 END) AS last_24h,
                     COUNT(*) AS last_7d,
                     COUNT(DISTINCT client_id) AS clients_7d
                FROM loginverify_event WHERE created_at > :week
@@ -983,20 +1016,40 @@ class Service implements InjectionAwareInterface, ProviderInterface
     {
         $this->ensureSchema();
 
-        return $this->db()->fetchAllAssociative(
-            'SELECT ch.client_id, c.email, COUNT(*) AS codes_sent, MAX(ch.created_at) AS last_sent,
-                    GROUP_CONCAT(DISTINCT ch.country) AS countries
-               FROM loginverify_challenge ch
-               JOIN client c ON c.id = ch.client_id
-              WHERE ch.purpose = :p AND ch.created_at > :week
+        $where = 'ch.purpose = :p AND ch.created_at > :week
                 AND (
                     (ch.consumed_at IS NULL AND ch.expires_at <= :now)
                     OR ch.attempts >= :max
-                )
+                )';
+        $params = ['p' => self::PURPOSE_LOGIN, 'week' => $this->now(-7 * 86400), 'now' => $this->now(), 'max' => self::MAX_ATTEMPTS];
+
+        $rows = $this->db()->fetchAllAssociative(
+            "SELECT ch.client_id, c.email, COUNT(*) AS codes_sent, MAX(ch.created_at) AS last_sent
+               FROM loginverify_challenge ch
+               JOIN client c ON c.id = ch.client_id
+              WHERE {$where}
               GROUP BY ch.client_id, c.email
-              ORDER BY last_sent DESC LIMIT 200',
-            ['p' => self::PURPOSE_LOGIN, 'week' => $this->now(-7 * 86400), 'now' => $this->now(), 'max' => self::MAX_ATTEMPTS]
+              ORDER BY last_sent DESC LIMIT 200",
+            $params
         );
+
+        // Gathered here rather than with GROUP_CONCAT, which PostgreSQL lacks.
+        $countries = [];
+        foreach ($this->db()->fetchAllAssociative(
+            "SELECT DISTINCT ch.client_id, ch.country FROM loginverify_challenge ch WHERE {$where} AND ch.country IS NOT NULL",
+            $params
+        ) as $row) {
+            $countries[(int) $row['client_id']][] = (string) $row['country'];
+        }
+
+        foreach ($rows as &$row) {
+            $list = $countries[(int) $row['client_id']] ?? [];
+            sort($list);
+            $row['countries'] = $list === [] ? null : implode(',', $list);
+        }
+        unset($row);
+
+        return $rows;
     }
 
     /**
@@ -1006,19 +1059,27 @@ class Service implements InjectionAwareInterface, ProviderInterface
     public function signOutAllClients(): int
     {
         $count = 0;
-        $sessions = $this->db()->fetchAllAssociative('SELECT id, content FROM session WHERE content IS NOT NULL AND OCTET_LENGTH(content) > 0');
+        $sessions = $this->db()->fetchAllAssociative('SELECT id, content FROM session WHERE content IS NOT NULL');
         foreach ($sessions as $session) {
-            $content = $session['content'];
-            $data = is_resource($content) ? (string) stream_get_contents($content) : (string) $content;
+            // PostgreSQL hands binary columns back as streams.
+            $data = self::binaryString($session['content']);
+            if ($data === '') {
+                continue;
+            }
             $clientId = $this->sessionAttributes($data)['client_id'] ?? null;
             if (is_int($clientId) && $clientId > 0) {
-                $this->db()->executeStatement('DELETE FROM session WHERE id = :id', ['id' => $session['id']]);
+                $this->db()->executeStatement('DELETE FROM session WHERE id = :id', ['id' => self::binaryString($session['id'])]);
                 ++$count;
             }
         }
         $this->di['logger']->info('Signed out {count} client sessions', ['count' => $count]);
 
         return $count;
+    }
+
+    private static function binaryString(mixed $value): string
+    {
+        return is_resource($value) ? (string) stream_get_contents($value) : (string) $value;
     }
 
     /**
@@ -1435,9 +1496,11 @@ class Service implements InjectionAwareInterface, ProviderInterface
     /**
      * Creates the module's tables that are missing.
      *
-     * MariaDB commits any open transaction before CREATE TABLE, even
-     * CREATE TABLE IF NOT EXISTS for a table that exists, so each table is
-     * looked up first (which commits nothing) and only created when missing.
+     * The tables are described once below and built with Doctrine's schema
+     * tools, so the same definitions work on MySQL/MariaDB, PostgreSQL and
+     * SQLite. MariaDB commits any open transaction before CREATE TABLE, so
+     * each table is looked up first (which commits nothing) and only created
+     * when missing.
      */
     public function ensureSchema(): void
     {
@@ -1453,91 +1516,163 @@ class Service implements InjectionAwareInterface, ProviderInterface
                 if ($db->isTransactionActive()) {
                     throw new \LogicException("Table {$table} is missing and cannot be created inside a transaction.");
                 }
-                $db->executeStatement(self::TABLES[$table]);
+                $schemaManager->createTable(self::tableSchema($table));
             }
             self::$knownTables[$table] = true;
         }
     }
 
+    /**
+     * The Doctrine description of one of the module's tables.
+     */
+    public static function tableSchema(string $name): Table
+    {
+        $definition = self::TABLES[$name];
+        // Only MySQL/MariaDB read these; the other platforms ignore them.
+        $editor = Table::editor()
+            ->setUnquotedName($name)
+            ->setOptions(['engine' => 'InnoDB', 'charset' => 'utf8mb4', 'collation' => 'utf8mb4_unicode_ci']);
+
+        foreach ($definition['columns'] as $column => $spec) {
+            $columnEditor = Column::editor()
+                ->setUnquotedName($column)
+                ->setTypeName($spec['type'])
+                ->setNotNull(!($spec['null'] ?? false))
+                ->setAutoincrement($spec['autoincrement'] ?? false)
+                ->setFixed($spec['fixed'] ?? false);
+            if (isset($spec['length'])) {
+                $columnEditor->setLength($spec['length']);
+            }
+            if (array_key_exists('default', $spec)) {
+                $columnEditor->setDefaultValue($spec['default']);
+            }
+            $editor->addColumn($columnEditor->create());
+        }
+
+        $editor->addPrimaryKeyConstraint(PrimaryKeyConstraint::editor()->setUnquotedColumnNames(...$definition['primary'])->create());
+
+        // Index names are prefixed with the table: PostgreSQL and SQLite
+        // want them unique across the whole database.
+        foreach ($definition['indexes'] ?? [] as $index => $columns) {
+            $editor->addIndex(Index::editor()->setUnquotedName($name . '_' . $index)->setUnquotedColumnNames(...$columns)->create());
+        }
+        foreach ($definition['unique'] ?? [] as $index => $columns) {
+            $editor->addIndex(Index::editor()->setUnquotedName($name . '_' . $index)->setType(IndexType::UNIQUE)->setUnquotedColumnNames(...$columns)->create());
+        }
+
+        return $editor->create();
+    }
+
+    private const ID = ['type' => Types::BIGINT, 'autoincrement' => true];
+    private const CLIENT_ID = ['type' => Types::BIGINT];
+    private const IP = ['type' => Types::STRING, 'length' => 45, 'null' => true];
+    private const COUNTRY = ['type' => Types::STRING, 'length' => 2, 'fixed' => true, 'null' => true];
+    private const HASH = ['type' => Types::STRING, 'length' => 64, 'fixed' => true];
+    private const EMAIL = ['type' => Types::STRING, 'length' => 255];
+    private const DATE = ['type' => Types::DATETIME_IMMUTABLE];
+    private const DATE_NULL = ['type' => Types::DATETIME_IMMUTABLE, 'null' => true];
+
+    /**
+     * @var array<string, array{
+     *     columns: array<string, array{type: string, length?: int, fixed?: bool, null?: bool, autoincrement?: bool, default?: mixed}>,
+     *     primary: non-empty-list<string>,
+     *     indexes?: array<string, non-empty-list<string>>,
+     *     unique?: array<string, non-empty-list<string>>
+     * }>
+     */
     private const TABLES = [
-        'loginverify_challenge' => 'CREATE TABLE IF NOT EXISTS loginverify_challenge (
-            id bigint(20) NOT NULL AUTO_INCREMENT,
-            client_id bigint(20) NOT NULL,
-            purpose varchar(20) NOT NULL,
-            code_hash varchar(64) NOT NULL,
-            target_email varchar(255) DEFAULT NULL,
-            ip varchar(45) DEFAULT NULL,
-            country char(2) DEFAULT NULL,
-            attempts int(11) NOT NULL DEFAULT 0,
-            sends int(11) NOT NULL DEFAULT 1,
-            last_sent_at datetime DEFAULT NULL,
-            expires_at datetime NOT NULL,
-            consumed_at datetime DEFAULT NULL,
-            created_at datetime DEFAULT NULL,
-            updated_at datetime DEFAULT NULL,
-            PRIMARY KEY (id),
-            KEY client_purpose_created (client_id, purpose, created_at)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
-        'loginverify_device' => 'CREATE TABLE IF NOT EXISTS loginverify_device (
-            id bigint(20) NOT NULL AUTO_INCREMENT,
-            client_id bigint(20) NOT NULL,
-            token_hash char(64) NOT NULL,
-            source varchar(20) NOT NULL,
-            country char(2) DEFAULT NULL,
-            first_ip varchar(45) DEFAULT NULL,
-            last_ip varchar(45) DEFAULT NULL,
-            user_agent varchar(255) DEFAULT NULL,
-            last_used_at datetime DEFAULT NULL,
-            expires_at datetime NOT NULL,
-            revoked_at datetime DEFAULT NULL,
-            created_at datetime DEFAULT NULL,
-            PRIMARY KEY (id),
-            UNIQUE KEY token_hash (token_hash),
-            KEY client_id (client_id)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
-        'loginverify_bypass' => 'CREATE TABLE IF NOT EXISTS loginverify_bypass (
-            id bigint(20) NOT NULL AUTO_INCREMENT,
-            client_id bigint(20) NOT NULL,
-            admin_id bigint(20) DEFAULT NULL,
-            expires_at datetime NOT NULL,
-            used_at datetime DEFAULT NULL,
-            created_at datetime DEFAULT NULL,
-            PRIMARY KEY (id),
-            KEY client_id (client_id)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
-        'loginverify_email_change' => 'CREATE TABLE IF NOT EXISTS loginverify_email_change (
-            id bigint(20) NOT NULL AUTO_INCREMENT,
-            client_id bigint(20) NOT NULL,
-            old_email varchar(255) NOT NULL,
-            new_email varchar(255) NOT NULL,
-            undo_hash char(64) NOT NULL,
-            undo_expires_at datetime NOT NULL,
-            undone_at datetime DEFAULT NULL,
-            ip varchar(45) DEFAULT NULL,
-            created_at datetime DEFAULT NULL,
-            updated_at datetime DEFAULT NULL,
-            PRIMARY KEY (id),
-            UNIQUE KEY undo_hash (undo_hash),
-            KEY client_id (client_id)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
-        'loginverify_backup_email' => 'CREATE TABLE IF NOT EXISTS loginverify_backup_email (
-            client_id bigint(20) NOT NULL,
-            email varchar(255) NOT NULL,
-            verified_at datetime DEFAULT NULL,
-            created_at datetime DEFAULT NULL,
-            updated_at datetime DEFAULT NULL,
-            PRIMARY KEY (client_id)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
-        'loginverify_event' => 'CREATE TABLE IF NOT EXISTS loginverify_event (
-            id bigint(20) NOT NULL AUTO_INCREMENT,
-            client_id bigint(20) NOT NULL,
-            event varchar(32) NOT NULL,
-            ip varchar(45) DEFAULT NULL,
-            country char(2) DEFAULT NULL,
-            created_at datetime NOT NULL,
-            PRIMARY KEY (id),
-            KEY event_created (event, created_at),
-            KEY client_created (client_id, created_at)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci',
+        'loginverify_challenge' => [
+            'columns' => [
+                'id' => self::ID,
+                'client_id' => self::CLIENT_ID,
+                'purpose' => ['type' => Types::STRING, 'length' => 20],
+                'code_hash' => ['type' => Types::STRING, 'length' => 64],
+                'target_email' => ['type' => Types::STRING, 'length' => 255, 'null' => true],
+                'ip' => self::IP,
+                'country' => self::COUNTRY,
+                'attempts' => ['type' => Types::INTEGER, 'default' => 0],
+                'sends' => ['type' => Types::INTEGER, 'default' => 1],
+                'last_sent_at' => self::DATE_NULL,
+                'expires_at' => self::DATE,
+                'consumed_at' => self::DATE_NULL,
+                'created_at' => self::DATE_NULL,
+                'updated_at' => self::DATE_NULL,
+            ],
+            'primary' => ['id'],
+            'indexes' => ['client_purpose_created' => ['client_id', 'purpose', 'created_at']],
+        ],
+        'loginverify_device' => [
+            'columns' => [
+                'id' => self::ID,
+                'client_id' => self::CLIENT_ID,
+                'token_hash' => self::HASH,
+                'source' => ['type' => Types::STRING, 'length' => 20],
+                'country' => self::COUNTRY,
+                'first_ip' => self::IP,
+                'last_ip' => self::IP,
+                'user_agent' => ['type' => Types::STRING, 'length' => 255, 'null' => true],
+                'last_used_at' => self::DATE_NULL,
+                'expires_at' => self::DATE,
+                'revoked_at' => self::DATE_NULL,
+                'created_at' => self::DATE_NULL,
+            ],
+            'primary' => ['id'],
+            'indexes' => ['client_id' => ['client_id']],
+            'unique' => ['token_hash' => ['token_hash']],
+        ],
+        'loginverify_bypass' => [
+            'columns' => [
+                'id' => self::ID,
+                'client_id' => self::CLIENT_ID,
+                'admin_id' => ['type' => Types::BIGINT, 'null' => true],
+                'expires_at' => self::DATE,
+                'used_at' => self::DATE_NULL,
+                'created_at' => self::DATE_NULL,
+            ],
+            'primary' => ['id'],
+            'indexes' => ['client_id' => ['client_id']],
+        ],
+        'loginverify_email_change' => [
+            'columns' => [
+                'id' => self::ID,
+                'client_id' => self::CLIENT_ID,
+                'old_email' => self::EMAIL,
+                'new_email' => self::EMAIL,
+                'undo_hash' => self::HASH,
+                'undo_expires_at' => self::DATE,
+                'undone_at' => self::DATE_NULL,
+                'ip' => self::IP,
+                'created_at' => self::DATE_NULL,
+                'updated_at' => self::DATE_NULL,
+            ],
+            'primary' => ['id'],
+            'indexes' => ['client_id' => ['client_id']],
+            'unique' => ['undo_hash' => ['undo_hash']],
+        ],
+        'loginverify_backup_email' => [
+            'columns' => [
+                'client_id' => self::CLIENT_ID,
+                'email' => self::EMAIL,
+                'verified_at' => self::DATE_NULL,
+                'created_at' => self::DATE_NULL,
+                'updated_at' => self::DATE_NULL,
+            ],
+            'primary' => ['client_id'],
+        ],
+        'loginverify_event' => [
+            'columns' => [
+                'id' => self::ID,
+                'client_id' => self::CLIENT_ID,
+                'event' => ['type' => Types::STRING, 'length' => 32],
+                'ip' => self::IP,
+                'country' => self::COUNTRY,
+                'created_at' => self::DATE,
+            ],
+            'primary' => ['id'],
+            'indexes' => [
+                'event_created' => ['event', 'created_at'],
+                'client_created' => ['client_id', 'created_at'],
+            ],
+        ],
     ];
 }

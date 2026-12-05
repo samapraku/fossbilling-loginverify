@@ -12,6 +12,11 @@ use Box\Mod\Client\Entity\Client;
 use Box\Mod\Client\Event\AfterClientLoginEvent;
 use Box\Mod\Loginverify\Service;
 use Box\Mod\Profile\Event\BeforeClientProfileUpdateEvent;
+use Doctrine\DBAL\Exception\UniqueConstraintViolationException;
+use Doctrine\DBAL\Platforms\MariaDBPlatform;
+use Doctrine\DBAL\Platforms\MySQL80Platform;
+use Doctrine\DBAL\Platforms\PostgreSQLPlatform;
+use Doctrine\DBAL\Platforms\SQLitePlatform;
 use FOSSBilling\Core\Exception\InformationException;
 use Symfony\Component\EventDispatcher\Attribute\AsEventListener;
 
@@ -52,6 +57,17 @@ function loginverify_service(array $config = [], array $services = [], ?Client $
     $service->setDi($di);
 
     return [$service, $di, $dbal];
+}
+
+/**
+ * Makes the client's hosting order for clientsite.example visible to the
+ * service's domain lookup.
+ */
+function loginverify_hosted_domain(Mockery\MockInterface $dbal): void
+{
+    $dbal->shouldReceive('fetchAllAssociative')
+        ->withArgs(fn (string $sql): bool => str_contains($sql, 'FROM service_hosting'))
+        ->andReturn([['sld' => 'ClientSite', 'tld' => '.example']]);
 }
 
 /**
@@ -319,7 +335,7 @@ test('the sign-in this module finishes is not held again', function (): void {
 
 test('a backup address is required when the email is at a domain hosted here', function (string $email, bool $required): void {
     [$service, , $dbal] = loginverify_service();
-    $dbal->shouldReceive('fetchFirstColumn')->andReturn(['clientsite.example']);
+    loginverify_hosted_domain($dbal);
     $client = createEntity(Client::class, ['id' => 7, 'email' => $email]);
 
     expect($service->isBackupEmailRequired($client))->toBe($required);
@@ -331,7 +347,7 @@ test('a backup address is required when the email is at a domain hosted here', f
 test('a backup address must be elsewhere and different from the main one', function (string $backup, string $message): void {
     [$service, $di, $dbal] = loginverify_service(['mode' => 'enforce']);
     $di['password'] = Mockery::mock()->shouldReceive('verify')->andReturnTrue()->getMock();
-    $dbal->shouldReceive('fetchFirstColumn')->andReturn(['clientsite.example']);
+    loginverify_hosted_domain($dbal);
     $client = createEntity(Client::class, ['id' => 7, 'email' => 'info@clientsite.example', 'pass' => 'hash']);
 
     expect(fn () => $service->requestBackupEmail($client, $backup, 'secret', '203.0.113.5'))
@@ -360,8 +376,10 @@ test('signing all clients out ends client sessions only', function (): void {
         ['id' => 'client', 'content' => '_sf2_attributes|' . serialize(['client_id' => 7])],
         ['id' => 'admin', 'content' => '_sf2_attributes|' . serialize(['admin' => ['id' => 1]])],
         ['id' => 'guest', 'content' => '_sf2_attributes|' . serialize([])],
+        ['id' => 'empty', 'content' => ''],
     ]);
-    $dbal->shouldReceive('executeStatement')->once()->with('DELETE FROM session WHERE id = :id', ['id' => 'client'])->andReturn(1);
+    $dbal->shouldReceive('executeStatement')->once()
+        ->with('DELETE FROM session WHERE id = :id', ['id' => 'client'])->andReturn(1);
 
     expect($service->signOutAllClients())->toBe(1);
 });
@@ -431,4 +449,86 @@ test('a bypass that was used or has ended cannot be cancelled', function (): voi
     $dbal->shouldNotReceive('executeStatement');
 
     expect(fn () => $service->cancelBypass(5))->toThrow(InformationException::class, 'already used or has ended');
+});
+
+test('the tables can be created on every database FOSSBilling supports', function (Doctrine\DBAL\Platforms\AbstractPlatform $platform, bool $mysql): void {
+    $tables = ['loginverify_challenge', 'loginverify_device', 'loginverify_bypass', 'loginverify_email_change', 'loginverify_backup_email', 'loginverify_event'];
+    $indexNames = [];
+
+    foreach ($tables as $name) {
+        $table = Service::tableSchema($name);
+        $sql = implode(";\n", $platform->getCreateTableSQL($table));
+
+        expect($sql)->toContain('CREATE TABLE ' . $name);
+        if ($mysql) {
+            expect($sql)->toContain('ENGINE = InnoDB')->toContain('utf8mb4_unicode_ci');
+        } else {
+            expect($sql)->not->toContain('AUTO_INCREMENT')->not->toContain('ENGINE');
+        }
+        foreach ($table->getIndexes() as $index) {
+            if (!$index->isPrimary()) {
+                $indexNames[] = $index->getName();
+            }
+        }
+    }
+
+    // PostgreSQL and SQLite need index names that are unique across the database.
+    expect($indexNames)->toBe(array_unique($indexNames));
+})->with([
+    'MySQL' => [new MySQL80Platform(), true],
+    'MariaDB' => [new MariaDBPlatform(), true],
+    'PostgreSQL' => [new PostgreSQLPlatform(), false],
+    'SQLite' => [new SQLitePlatform(), false],
+]);
+
+test('a verified backup address replaces the earlier one', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $dbal->shouldReceive('fetchOne')->with(Mockery::pattern('/FROM loginverify_backup_email/'), Mockery::any())->andReturn(1);
+    $dbal->shouldReceive('executeStatement')->once()
+        ->withArgs(fn (string $sql, array $params): bool => str_starts_with($sql, 'UPDATE loginverify_backup_email') && $params['email'] === 'new@example.org')
+        ->andReturn(1);
+
+    (new ReflectionMethod(Service::class, 'saveBackupEmail'))->invoke($service, 7, 'new@example.org');
+});
+
+test('a first backup address is inserted, and updated if another request got there first', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $dbal->shouldReceive('executeStatement')->once()
+        ->withArgs(fn (string $sql): bool => str_contains($sql, 'INSERT INTO loginverify_backup_email'))
+        ->andThrow(Mockery::mock(UniqueConstraintViolationException::class));
+    $dbal->shouldReceive('executeStatement')->once()
+        ->withArgs(fn (string $sql): bool => str_starts_with($sql, 'UPDATE loginverify_backup_email'))
+        ->andReturn(1);
+
+    (new ReflectionMethod(Service::class, 'saveBackupEmail'))->invoke($service, 7, 'new@example.org');
+});
+
+test('codes never entered list each client once with all their countries', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $dbal->shouldReceive('fetchAllAssociative')
+        ->withArgs(fn (string $sql): bool => str_contains($sql, 'COUNT(*) AS codes_sent'))
+        ->andReturn([
+            ['client_id' => 7, 'email' => 'a@example.com', 'codes_sent' => 3, 'last_sent' => '2026-12-05 10:00:00'],
+            ['client_id' => 8, 'email' => 'b@example.com', 'codes_sent' => 1, 'last_sent' => '2026-12-04 10:00:00'],
+        ]);
+    $dbal->shouldReceive('fetchAllAssociative')
+        ->withArgs(fn (string $sql): bool => str_contains($sql, 'SELECT DISTINCT ch.client_id, ch.country'))
+        ->andReturn([['client_id' => 7, 'country' => 'US'], ['client_id' => 7, 'country' => 'BR']]);
+
+    $rows = $service->getUnverifiedChallenges();
+
+    expect($rows[0]['countries'])->toBe('BR,US')
+        ->and($rows[1]['countries'])->toBeNull();
+});
+
+test('the bypass list joins the client name from its parts', function (): void {
+    [$service, , $dbal] = loginverify_service();
+    $dbal->shouldReceive('fetchAllAssociative')->andReturn([
+        ['id' => 1, 'client_id' => 7, 'email' => 'a@example.com', 'first_name' => 'Ama', 'last_name' => null, 'admin_name' => 'Staff', 'created_at' => '2026-12-05 10:00:00', 'expires_at' => '2000-01-01 00:00:00', 'used_at' => null],
+    ]);
+
+    $row = $service->getBypasses()[0];
+
+    expect($row['client_name'])->toBe('Ama')
+        ->and($row)->not->toHaveKey('first_name');
 });

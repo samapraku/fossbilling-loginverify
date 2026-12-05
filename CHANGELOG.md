@@ -1,7 +1,10 @@
 # Changelog
 
-## 1.1.2 - 2026-12-06
+## 1.2.0 - 2026-12-06
 
+- Works on every database FOSSBilling supports: PostgreSQL and SQLite as well
+  as MySQL and MariaDB. The tables are now described with Doctrine's schema
+  tools instead of MySQL-only SQL. Existing tables are left as they are.
 - The settings page opens on a fresh install, before the settings were first
   saved. It used to fail with a server error.
 - Looking up a client ID that does not exist says so instead of failing with

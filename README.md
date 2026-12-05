@@ -27,7 +27,7 @@ The module also protects the email address that the codes go to:
   widget slots and `manifest_version: 1` format that are on FOSSBilling's `main`
   branch but not in the 0.8.9 release.
 - PHP 8.3 or later.
-- MySQL or MariaDB.
+- MySQL, MariaDB, PostgreSQL or SQLite: any database FOSSBilling runs on.
 
 ## Installation
 
