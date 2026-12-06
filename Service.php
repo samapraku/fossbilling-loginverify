@@ -33,6 +33,16 @@ use FOSSBilling\Core\System\Config;
 use FOSSBilling\Core\Validation\EmailValidator;
 use Symfony\Component\EventDispatcher\Attribute\AsEventListener;
 
+// FOSSBilling 0.8.9 and older ignore the manifest's "requires" and install
+// the module anyway. The class below would then fail on interfaces those
+// versions lack, with a fatal error and no explanation. FOSSBilling loads this
+// file first when installing a module, so stop here with a message instead.
+if (!interface_exists(InjectionAwareInterface::class)) {
+    // A plain exception: FOSSBilling's own exception classes moved between
+    // releases. The admin API shows its message to staff as written.
+    throw new \RuntimeException('Login verification needs a FOSSBilling release newer than 0.8.9. Update FOSSBilling, then install the module again.');
+}
+
 /**
  * Emails a one-time code when a client signs in from a browser that has not
  * been verified before, and guards the account's email address with a code

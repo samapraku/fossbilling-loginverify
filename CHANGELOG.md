@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Installing on FOSSBilling 0.8.9 or older stops with "Login verification
+  needs a FOSSBilling release newer than 0.8.9" instead of a fatal error.
+  Those versions ignore the manifest's `requires`.
+
 ## 1.2.3 - 2026-12-06
 
 - The bypass duration dropdown is wide enough for its text ("Valid for 24 hours"
