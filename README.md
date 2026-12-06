@@ -86,6 +86,8 @@ login verification**.
 - A widget in the `client.page.login.form.after` slot handles the login form's
   submit. On error `2601` it replaces the form with the code step. The code
   step also opens when a sign-in is already waiting, for example after a reload.
+  Its "Send a new code" button counts down the wait between emails, and gives
+  way to a note once the sign-in has sent all 3.
 - A remembered browser holds a random 64-character cookie. Only its SHA-256 hash
   is stored. Codes are stored as HMACs keyed on the installation salt.
 - Code emails are rate-limited: 5 per account per hour, 3 per sign-in, with 60

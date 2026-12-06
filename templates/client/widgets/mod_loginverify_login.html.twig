@@ -26,9 +26,10 @@
         <button type="submit" class="btn btn-primary w-100 mb-3">{{ 'Verify and sign in'|trans }}</button>
     </form>
     <div class="d-flex justify-content-between">
-        <button type="button" class="btn btn-link p-0" id="loginverify-resend">{{ 'Send a new code'|trans }}</button>
+        <button type="button" class="btn btn-link p-0" id="loginverify-resend" data-resend-in="{{ loginverify.resend_in|default(0) }}" data-cooldown="{{ loginverify.resend_cooldown|default(60) }}" data-sends-left="{{ loginverify.sends_left|default(1) }}">{{ 'Send a new code'|trans }}</button>
         <button type="button" class="btn btn-link p-0" id="loginverify-cancel">{{ 'Start over'|trans }}</button>
     </div>
+    <p id="loginverify-no-more" class="small text-secondary mt-2 mb-0 d-none">{{ 'No more codes can be sent for this sign-in. To get another, choose Start over and sign in again.'|trans }}</p>
 </div>
 
 <script>
@@ -52,6 +53,40 @@ document.addEventListener('DOMContentLoaded', function () {
             window.alert(message);
         }
     };
+    // "Send a new code" counts down the wait between emails and gives way
+    // to a note once the sign-in has sent every email it may.
+    var resendButton = document.getElementById('loginverify-resend');
+    var noMore = document.getElementById('loginverify-no-more');
+    var resendCooldown = parseInt(resendButton.dataset.cooldown, 10) || 60;
+    var sendsLeft = parseInt(resendButton.dataset.sendsLeft, 10);
+    var resendAt = Date.now() + (parseInt(resendButton.dataset.resendIn, 10) || 0) * 1000;
+    var resendTimer = null;
+    var resending = false;
+    var resendWait = function () {
+        return Math.max(0, Math.ceil((resendAt - Date.now()) / 1000));
+    };
+    var showResend = function () {
+        var wait = resendWait();
+        resendButton.classList.toggle('d-none', sendsLeft <= 0);
+        noMore.classList.toggle('d-none', sendsLeft > 0);
+        if (sendsLeft > 0 && wait > 0) {
+            var time = Math.floor(wait / 60) + ':' + ('0' + (wait % 60)).slice(-2);
+            resendButton.textContent = '{{ 'Send a new code in :time'|trans|e('js') }}'.replace(':time', time);
+            resendButton.disabled = true;
+        } else {
+            clearInterval(resendTimer);
+            resendButton.textContent = '{{ 'Send a new code'|trans|e('js') }}';
+            resendButton.disabled = resending;
+        }
+    };
+    var startResendTimer = function () {
+        clearInterval(resendTimer);
+        showResend();
+        if (sendsLeft > 0 && resendWait() > 0) {
+            resendTimer = setInterval(showResend, 1000);
+        }
+    };
+
     var showStep = function (message) {
         if (message) {
             document.getElementById('loginverify-message').textContent = message;
@@ -72,6 +107,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
     if (!step.classList.contains('d-none')) {
         loginForm.classList.add('d-none');
+        startResendTimer();
     }
 
     // Capture phase on the document runs before the core form handler.
@@ -88,6 +124,15 @@ document.addEventListener('DOMContentLoaded', function () {
         }, function (error) {
             if (Number(error.code) === 2601 /* Service::ERROR_CODE_REQUIRED */) {
                 showStep(error.message);
+                // A new sign-in: take its wait and emails left from the status.
+                post('{{ 'loginverify/status'|api_url(role: 'guest') }}', {}, function (status) {
+                    if (status && status.pending) {
+                        resendCooldown = status.resend_cooldown;
+                        sendsLeft = status.sends_left;
+                        resendAt = Date.now() + status.resend_in * 1000;
+                        startResendTimer();
+                    }
+                });
             } else {
                 notify(error.message, 'error');
             }
@@ -104,9 +149,22 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     });
 
-    document.getElementById('loginverify-resend').addEventListener('click', function () {
+    resendButton.addEventListener('click', function () {
+        if (resending || resendWait() > 0 || sendsLeft <= 0) {
+            return;
+        }
+        resending = true;
+        resendButton.disabled = true;
         post('{{ 'loginverify/resend'|api_url(role: 'guest') }}', {}, function () {
+            resending = false;
+            sendsLeft -= 1;
+            resendAt = Date.now() + resendCooldown * 1000;
+            startResendTimer();
             notify('{{ 'A new code was sent.'|trans|e('js') }}', 'success');
+        }, function (error) {
+            resending = false;
+            showResend();
+            notify(error.message, 'error');
         });
     });
 

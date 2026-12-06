@@ -20,7 +20,7 @@ class Guest extends \FOSSBilling\Core\Api\AbstractApi
      *
      * @param array<string, mixed> $data
      *
-     * @return array<string, mixed> - pending (bool), email (masked), expires_in and resend_in (seconds)
+     * @return array<string, mixed> - pending (bool), email (masked), expires_in, resend_in and resend_cooldown (seconds), sends_left (emails this sign-in can still send)
      */
     public function status(array $data): array
     {

@@ -1,7 +1,12 @@
 # Changelog
 
-## Unreleased
+## 1.2.4 - 2026-12-06
 
+- "Send a new code" on the sign-in code step counts down the wait before
+  another code can be sent ("Send a new code in 0:45") and cannot be clicked
+  until then. Once the sign-in has sent all 3 emails it gives way to a note
+  saying so.
+- `loginverify/status` also returns `resend_cooldown` and `sends_left`.
 - Installing on FOSSBilling 0.8.9 or older stops with "Login verification
   needs a FOSSBilling release newer than 0.8.9" instead of a fatal error.
   Those versions ignore the manifest's `requires`.

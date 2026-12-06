@@ -341,6 +341,8 @@ class Service implements InjectionAwareInterface, ProviderInterface
             'email' => $this->maskedCodeRecipients((int) $pending['client_id']),
             'expires_in' => max(0, strtotime((string) $challenge['expires_at']) - time()),
             'resend_in' => $this->resendWait($challenge),
+            'resend_cooldown' => self::RESEND_COOLDOWN_SECONDS,
+            'sends_left' => max(0, self::MAX_SENDS_PER_CHALLENGE - (int) $challenge['sends']),
         ];
     }
 

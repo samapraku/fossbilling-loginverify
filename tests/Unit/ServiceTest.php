@@ -610,3 +610,28 @@ test('the never-entered list comes a page at a time', function (): void {
         ->and($first['page'])->toBe(1)
         ->and($pages)->toBe([[20, 20], [20, 40], [20, 0]]);
 });
+
+test('a waiting sign-in reports how long until another code can be sent and how many are left', function (int $sends, int $sentAgo, int $resendIn, int $sendsLeft): void {
+    [$service, $di, $dbal] = loginverify_service(['mode' => 'enforce']);
+    $di['session']->shouldReceive('get')->with(Service::SESSION_PENDING)->andReturn(['client_id' => 7, 'challenge_id' => 3]);
+    $dbal->shouldReceive('fetchAssociative')->andReturn([
+        'id' => 3,
+        'client_id' => 7,
+        'attempts' => 0,
+        'sends' => $sends,
+        'consumed_at' => null,
+        'last_sent_at' => date('Y-m-d H:i:s', time() - $sentAgo),
+        'expires_at' => date('Y-m-d H:i:s', time() + 300),
+    ]);
+
+    expect($service->getPendingLogin())
+        ->pending->toBeTrue()
+        ->resend_in->toBeBetween($resendIn - 1, $resendIn)
+        ->resend_cooldown->toBe(Service::RESEND_COOLDOWN_SECONDS)
+        ->sends_left->toBe($sendsLeft);
+})->with([
+    'just sent' => [1, 0, 60, 2],
+    'sent 45 seconds ago' => [1, 45, 15, 2],
+    'wait over, one resend left' => [2, 90, 0, 1],
+    'every email used' => [3, 90, 0, 0],
+]);
