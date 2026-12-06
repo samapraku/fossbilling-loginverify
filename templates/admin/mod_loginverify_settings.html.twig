@@ -47,7 +47,7 @@
                 <div class="col-md-4">
                     <input class="form-control" type="text" name="client" value="{{ request.client_id }}" placeholder="{{ 'Client ID or email address'|trans }}" required>
                 </div>
-                <div class="col-md-2">
+                <div class="col-auto">
                     <select class="form-select" name="hours" aria-label="{{ 'Valid for'|trans }}">
                         <option value="1">{{ 'Valid for 1 hour'|trans }}</option>
                         <option value="24" selected>{{ 'Valid for 24 hours'|trans }}</option>
@@ -180,9 +180,29 @@
                 </tr>
                 </thead>
                 <tbody>
+                {% set event_labels = {
+                    'code_sent': 'Sign-in code sent'|trans,
+                    'code_resent': 'Sign-in code sent again'|trans,
+                    'code_verified': 'Sign-in code entered'|trans,
+                    'code_failed': 'Wrong code entered'|trans,
+                    'code_rate_limited': 'Code requests blocked (too many)'|trans,
+                    'trusted_device': 'Signed in from a remembered browser'|trans,
+                    'monitor_trusted': 'Remembered without a code (Monitor)'|trans,
+                    'monitor_would_challenge': 'Would have needed a code (Monitor)'|trans,
+                    'bypass_granted': 'Sign-in without code allowed'|trans,
+                    'bypass_used': 'Signed in without code'|trans,
+                    'bypass_cancelled': 'Sign-in without code cancelled'|trans,
+                    'email_change_requested': 'Email change code sent'|trans,
+                    'email_changed': 'Email address changed'|trans,
+                    'email_change_undone': 'Email change undone'|trans,
+                    'backup_email_requested': 'Backup address code sent'|trans,
+                    'backup_email_set': 'Backup address confirmed'|trans,
+                    'backup_email_removed': 'Backup address removed by the client'|trans,
+                    'backup_email_removed_by_staff': 'Backup address removed by staff'|trans,
+                } %}
                 {% for row in admin.loginverify_stats %}
                     <tr>
-                        <td><code>{{ row.event }}</code></td>
+                        <td title="{{ row.event }}">{{ event_labels[row.event]|default(row.event) }}</td>
                         <td class="text-end">{{ row.last_24h }}</td>
                         <td class="text-end">{{ row.last_7d }}</td>
                         <td class="text-end">{{ row.clients_7d }}</td>
@@ -235,8 +255,10 @@
                         <td>
                             {{ row.countries|default('-') }}
                             {% if row.other_country %}
-                                <span class="badge text-bg-danger ms-1">{{ 'Other country'|trans }}</span>
-                                <small class="text-muted">{{ 'client in %country%'|trans({ '%country%': row.client_country }) }}</small>
+                                <span class="text-nowrap ms-1">
+                                    <span class="badge text-bg-danger">{{ 'Other country'|trans }}</span>
+                                    <small class="text-muted">{{ 'client in %country%'|trans({ '%country%': row.client_country }) }}</small>
+                                </span>
                             {% endif %}
                         </td>
                         <td class="text-end">{{ row.codes_sent }}</td>

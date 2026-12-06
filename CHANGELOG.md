@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.2.3 - 2026-12-06
+
+- The bypass duration dropdown is wide enough for its text ("Valid for 24 hours"
+  was cut off).
+- The activity table names events in words; the event's code name shows on
+  hover.
+- The "Other country" badge and the client's country stay on one line.
+
 ## 1.2.2 - 2026-12-06
 
 - "Codes sent but never entered" shows 20 clients a page with Previous and
